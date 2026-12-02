@@ -66,6 +66,21 @@ nice -n 19 python3 "$repo/vd-fix-analyze/scripts/run.py" prepare --config "$conf
 
 任务回执包含 task ID、input digest、attempt 和目录。默认复用相同输入的有效任务。明确重做时加 `--new-attempt`。原始日志或快照改变后按新摘要另建任务。老快照没有最终日志摘要关联时仅供诊断。
 
+### 凭据命中的包
+
+状态的 `analysis_blocked` 和待办列出输入名、SHA256、模式索引和行号。其它包继续生成任务。只有 FatTank 在自己的终端核对后才可确认在任务副本里遮盖命中行。原件保持原样，请只在本机查阅。下面的 `round` 是构建键，`package` 与 `arch` 取自该条待办。
+
+```bash
+nice -n 19 "$run/venv/bin/python" "$repo/vd-fix-analyze/scripts/run.py" redact-credential-hits \
+  --config "$config" --round "$round" --package "$package" --arch "$arch"
+nice -n 19 "$run/venv/bin/python" "$repo/vd-fix-analyze/scripts/run.py" redact-credential-hits \
+  --config "$config" --round "$round" --package "$package" --arch "$arch" --confirm "$prefix"
+nice -n 19 "$run/venv/bin/python" "$repo/vd-cosmos-workflow/scripts/run.py" tick \
+  --config "$config" --build-id "$build"
+```
+
+把 `prefix` 设为刚预览得到的 12 位前缀。输入变化时重新预览与核对。确认后的 TASK.md 和 diagnosis.json 会标明缺失的行。
+
 ## 3. 人工核验 ClineSR 扩展工作区
 
 1. 关掉命令执行、文件编辑和工作区外读取的自动批准。只给本轮新窗口打开数据根下的 `tasks/<轮次>/`。保持仓库目录和平时的工作区在该窗口外。

@@ -23,18 +23,18 @@ COMMANDS = {
     "analyze.import-diagnosis-families": Category.GENERATE,
     "analyze.accept": Category.ACCEPT,
     **{name: Category.HUMAN for name in (
-        "confirm-input", "bind-base-list", "inbox.done", "confirm", "confirm-group", "confirm-bug", "confirm-terminal", "approve",
+        "confirm-input", "analyze.redact-credential-hits", "bind-base-list", "inbox.done", "confirm", "confirm-group", "confirm-bug", "confirm-terminal", "approve",
         "attest", "resolve", "recover", "submit.confirm-contract", "bind", "rebind", "parse-override", "round.abandon")},
     **{name: Category.EXTERNAL for name in ("submit", "submit.once", "p4.create-cl", "p4.shelve")},
 }
 EVENTS = {
     Category.OBSERVE: {"observation_started", "observation_recorded", "observation_failed",
                        "artifact_recorded", "inbox_opened", "fetch_started", "fetch_completed",
-                       "workflow_intent", "workflow_result", "submit_observation", "submit_heartbeat"},
-    Category.GENERATE: {"analysis_prepared", "snapshot_started", "snapshot_completed", "snapshot_failed", "inbox_opened"},
+                       "workflow_intent", "workflow_result", "analysis_input_blocked", "submit_observation", "submit_heartbeat"},
+    Category.GENERATE: {"analysis_prepared", "analysis_input_blocked", "snapshot_started", "snapshot_completed", "snapshot_failed", "inbox_opened"},
     Category.ACCEPT: {"analysis_received", "analysis_rejected"},
     Category.HUMAN: {"confirmed", "approved", "terminal_confirmed", "attested", "resolved",
-                     "terminal_withdrawn", "input_confirmed", "base_list_bound", "inbox_closed", "bind", "rebind", "parse_overridden", "round_abandoned", "submit_decision", "submit_rerun_resolved", "submit_recovery", "submit_session_finished", "manual_action_pending"},
+                     "terminal_withdrawn", "input_confirmed", "analysis_input_redacted", "base_list_bound", "inbox_closed", "bind", "rebind", "parse_overridden", "round_abandoned", "submit_decision", "submit_rerun_resolved", "submit_recovery", "submit_session_finished", "manual_action_pending"},
     Category.EXTERNAL: {"submit_session_started", "submit_session_finished", "click_intent",
                         "base_source_attest", "submit_recovery", "submit_form_exposed", "hub_page_exposed", "manual_action_pending", "submit_result", "submit_request", "submit_outcome", "p4_operation_started", "p4_operation_result"},
 }

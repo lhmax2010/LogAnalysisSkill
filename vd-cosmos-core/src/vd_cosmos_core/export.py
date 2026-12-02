@@ -9,7 +9,7 @@ from .errors import FlowError
 from .files import atomic_write, digest, json_bytes
 
 
-def check_content(content, config, *, test_exemptions=False):
+def check_content(content, config, *, test_exemptions=False, line_spans=False):
     try:
         text = content.decode("utf-8")
     except UnicodeError:
@@ -22,7 +22,10 @@ def check_content(content, config, *, test_exemptions=False):
             line_end = len(text) if line_end < 0 else line_end
             if test_exemptions and "\n" not in match.group() and "# credential-test-sample" in text[line_start:line_end]:
                 continue
-            hits.append({"pattern_index": index, "line": text.count("\n", 0, match.start()) + 1})
+            hit = {"pattern_index": index, "line": text.count("\n", 0, match.start()) + 1}
+            if line_spans:
+                hit["end_line"] = text.count("\n", 0, max(match.start(), match.end() - 1)) + 1
+            hits.append(hit)
     words_file = config.raw["prepush"].get("words_file")
     if words_file:
         try:

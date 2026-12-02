@@ -19,12 +19,29 @@ def sorted_body(value):
 def write_inbox(store, config):
     closed = {e['payload'].get('todo_key') for e in store.events(kinds=['inbox_closed'])}
     ordinary, analysis = [], {}
+    decisions = {e['payload']['decision_digest'] for e in store.events(kinds=['analysis_input_redacted'])}
+    latest = {(e['payload']['build'], e['payload']['package_sha256']): e['payload']['basis']
+              for e in store.events(kinds=['analysis_input_blocked'])}
+    prepared = {(e['payload']['build'], digest(json_bytes(e['payload']['package']))): e
+                for e in store.events(kinds=['analysis_prepared'])} if latest else {}
     for event in store.events(kinds=['inbox_opened']):
         payload = event['payload']
         todo = payload['todo']
         if todo['reason'] == 'analysis_tasks_ready':
             analysis[payload['build']] = payload
         elif payload.get('todo_key') not in closed:
+            if todo['reason'] == 'analysis_input_credential_pattern' and 'decision_digest' in todo:
+                identity = (payload['build'], todo['package_sha256'])
+                if latest.get(identity) != todo['basis']:
+                    continue
+                registered = prepared.get(identity)
+                if registered and registered['id'] > event['id']:
+                    task = registered['payload']
+                    if (task['final_log']['sha256'] != todo['basis']['final_log']
+                            or task['snapshot']['sha256'] != todo['basis']['snapshot']):
+                        continue
+                if todo['decision_digest'] in decisions:
+                    todo = {**todo, 'reason': 'analysis_input_redacted'}
             ordinary.append(todo)
     ordinary.extend(p['todo'] for p in analysis.values() if p['todo']['count'] and p.get('todo_key') not in closed)
     lines = ['# 待办', ''] + ['- ' + json.dumps(todo, ensure_ascii=False) for todo in ordinary]

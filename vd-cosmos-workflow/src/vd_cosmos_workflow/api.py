@@ -5,7 +5,7 @@ import signal
 import threading
 import uuid
 import time
-from vd_cosmos_core.analysis_projection import active_tasks, next_candidate, prepare_candidate, task_counts
+from vd_cosmos_core.analysis_projection import active_tasks, next_candidate, prepare_available, task_counts
 from vd_cosmos_core.commands import command_context
 from vd_cosmos_core.errors import FlowError
 from vd_cosmos_core.files import atomic_write, digest, json_bytes, load_json
@@ -149,8 +149,9 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
                     data = fetch_logs(reader, fresh)
                     data['evaluation'] = evaluation(reader, fresh)
             elif step == 'analyze':
-                analysis = prepare_candidate(config, store, key, reader.build_ref.run_id, state, candidate)
-                data = {'exit_code': 0, 'analysis_phase': analysis['state'], 'tasks': task_counts(analysis)}
+                analysis = prepare_available(config, store, context, key, reader.build_ref.run_id, state, analysis, candidate)
+                data = {'exit_code': 0, 'analysis_phase': analysis['state'], 'tasks': task_counts(analysis),
+                        'analysis_blocked': analysis['blocked'], 'analysis_redactions': analysis['redactions']}
                 current = store.head()
             else:
                 count = len(state['logs']['logs'])
@@ -159,6 +160,8 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
                                    'basis_version': fingerprint(previous),
                                    'message': f'有 {count} 个失败包待分析'}]}
         except FlowError as error:
+            if step == 'analyze' and expected_event is None:
+                current = store.head()
             data = {'exit_code': error.code, 'error': error.reason,
                     'todos': [error.details['todo']] if error.details.get('todo') else []}
             if error.details.get('request_evidence'):
@@ -192,6 +195,8 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
             payload['evaluation'] = evaluation(reader, previous)
             if not code and step == 'notify':
                 current = write_todos(store, context, current, key, data['todos'], config, retry=retry, heartbeat_retry=expected_event is None)
+        if phase == '结果已拉取' and analysis is None:
+            analysis = active_tasks(config, store, key, state['logs'])
         if analysis and phase == '结果已拉取':
             handoffs = [{'reason': 'analysis_handoff_pending', 'package': row['package'],
                          'basis_version': digest(json_bytes(row)), 'message': '转交目标无已登记任务，待人工检查'}
@@ -218,7 +223,11 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
         analysis_fields = {}
         if analysis and phase == '结果已拉取':
             analysis_fields = {'analysis_phase': analysis['state'], 'analysis_tasks': task_counts(analysis),
-                               'analysis_handoffs': analysis['handoffs']}
+                               'analysis_handoffs': analysis['handoffs'],
+                               'analysis_blocked': analysis['blocked'], 'analysis_redactions': analysis['redactions'],
+                               'analysis_candidates_remaining': bool(next_candidate(
+                                   config, store, key, {**state, 'observation': data if step == 'observe' else previous},
+                                   analysis))}
         return {'phase': phase, 'action': step, 'exit_code': code, 'last_event_id': current, 'artifact': artifact,
                 **analysis_fields, 'terminal_basis': (data if step == 'observe' else previous or {}).get('effective_terminal_basis'),
                 'watch_started_at': state.get('completed_at') if state.get('completed_evaluation') == evaluation(reader, data if step == 'observe' else previous or {}) else store.events(key, kinds=['workflow_result'], latest=True)[0]['created_at']}
@@ -274,13 +283,16 @@ def loop(config, reader_factory, *, max_ticks=None, on_sleep=None, expected_even
                     break
                 if result['phase'] == '结果已拉取' and result.get('terminal_basis'):
                     completed_start = seconds(result['watch_started_at']) if result.get('watch_started_at') else completed_start or time.time()
-                    if time.time() - completed_start >= config.raw['poll']['post_terminal_watch_s']:
+                    if (not result.get('analysis_candidates_remaining')
+                            and time.time() - completed_start >= config.raw['poll']['post_terminal_watch_s']):
                         break
                 else:
                     completed_start = None
                 if on_sleep:
                     on_sleep()
                 interval = config.raw['poll']['stopped_interval_s'] if result['phase'] in {'停止推进', '结果已拉取'} else config.raw['poll']['interval_s']
+                if result.get('analysis_candidates_remaining'):
+                    interval = config.raw['poll']['interval_s']
                 if result.get('uncounted'):
                     interval = config.raw['poll']['retry_after_event_s']
                 stop.wait(interval)
@@ -312,7 +324,9 @@ def status(config, reader=None):
         if request:
             result.update(request_reason=request.get('reason'), submit_reason=request.get('submit_reason'))
         if analysis:
-            result.update(analysis_phase=analysis['state'], analysis_tasks=task_counts(analysis))
+            result.update(analysis_phase=analysis['state'], analysis_tasks=task_counts(analysis),
+                          analysis_blocked=analysis['blocked'], analysis_redactions=analysis['redactions'])
+            result['todos'].extend(analysis['blocked'] + analysis['redactions'])
         return result
 
 

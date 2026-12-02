@@ -1,8 +1,10 @@
 """Immutable analysis inputs and complete byte provenance for the task document."""
 import json
 import re
+import tempfile
 import uuid
 
+from .analysis_credentials import BLOCKED, basis as credential_basis, guard, record_block
 from .analysis_workspace import setup_workspace, validate_skill
 from .analysis_tools import COMMAND, DIAGNOSTIC, R08, ROOT, analyze_log
 from .commands import command_context
@@ -96,6 +98,8 @@ def content_segments(log, files, fields, inputs, reference, context, category):
     yield 'template', 'vd-fix-analyze/SKILL.md', inputs['analysis-skill.md'], None
     yield 'template', 'vd-fix-analyze/RESULT-SCHEMA.md', inputs['result-schema.md'], None
     yield 'template', 'untrusted-marker', MARKER, None
+    if json.loads(inputs['diagnosis.json']).get('redactions'):
+        yield 'template', 'credential-redaction-notice', b'Matching lines were removed from task copies. See diagnosis.json for locations.\n', None
     yield 'reference', 'diagnosis-metadata', inputs['diagnosis.json'], None
     yield 'template', 'untrusted-marker', END_MARKER, None
     yield 'tool-evidence', 'registered-fields', json_bytes(fields), None
@@ -121,7 +125,7 @@ def content_segments(log, files, fields, inputs, reference, context, category):
             yield 'template', 'untrusted-marker', MARKER + f'Evidence ID: {evidence_id}\n'.encode(), None
             yield 'tool-evidence', name, raw[start:end], (evidence_id, start, end)
             yield 'template', 'untrusted-marker', END_MARKER, None
-    for name, raw in [('analyzer-json', json_bytes(reference)), ('patch-suggest-context', context)]:
+    for name, raw in [('analyzer-json', reference), ('patch-suggest-context', context)]:
         if raw:
             yield 'template', 'untrusted-marker', MARKER, None
             yield 'reference', name, raw, None
@@ -200,35 +204,90 @@ def checked_task(config, task):
     return raw, refs
 
 
+def redacted_json_document(raw, metadata):
+    """Keep the redacted document's physical line count in valid JSON."""
+    lines = [json.dumps(line.decode('utf-8', 'replace'), ensure_ascii=False).encode()
+             for line in raw.removesuffix(b'\n').split(b'\n')]
+    prefix = json.dumps(metadata, ensure_ascii=False).encode()[:-1] + b', "redacted_document_lines": ['
+    return prefix + b',\n'.join(lines) + b']}' + (b'\n' if raw.endswith(b'\n') else b'')
+
+
 def build_task(config, store, build, build_id, item, category, snapshot_record, snapshot,
                *, clang_release=None, make_adapter=analyze_log, force_new=False):
     package = item['key']
-    log = checked_file(config, item)
-    files, inputs = {}, {'build.log': log, 'snapshot-manifest.json': checked_file(config, snapshot_record),
-                         'team-rules.md': rule_bytes(), 'analysis-skill.md': SKILL_FILE.read_bytes(),
-                         'result-schema.md': SKILL_FILE.with_name('RESULT-SCHEMA.md').read_bytes()}
+    identity = credential_basis(config, item, snapshot_record)
+    redactions = []
+    registered = {'build.log': checked_file(config, item),
+                  'snapshot-manifest.json': checked_file(config, snapshot_record)}
+    templates = {'team-rules.md': rule_bytes(), 'analysis-skill.md': SKILL_FILE.read_bytes(),
+                 'result-schema.md': SKILL_FILE.with_name('RESULT-SCHEMA.md').read_bytes()}
+    files = {}
     for index, entry in enumerate(snapshot.get('files', []), 1):
         if entry.get('content'):
             name = f'source/{index:03d}'
-            inputs[name] = checked_file(config, entry['content'])
-            if digest(inputs[name]) != entry['sha256']:
+            registered[name] = checked_file(config, entry['content'])
+            if digest(registered[name]) != entry['sha256']:
                 raise FlowError(4, 'snapshot_content_digest_mismatch')
             files[name] = {'path': entry['depotFile'], 'sha256': entry['sha256'],
                            'editable': entry['edits_eligible'] and snapshot['mode'] == '可分析'}
+
+    def screen(inputs, *, depots=None, redactable=True):
+        guard(config, store, build, package, category, identity, inputs, redactions,
+              depots=depots, redactable=redactable)
+        for raw in inputs.values():
+            verify_text(config, raw)
+
+    screen(templates, redactable=False)
+    screen(registered, depots={name: entry['path'] for name, entry in files.items()})
+    manifest_redacted = digest(registered['snapshot-manifest.json']) != snapshot_record['sha256']
+    if manifest_redacted:
+        registered['snapshot-manifest.json'] = redacted_json_document(
+            registered['snapshot-manifest.json'], {'redacted': True})
+        screen({'snapshot-manifest.json': registered['snapshot-manifest.json']}, redactable=False)
+    for name, source in files.items():
+        current_sha = digest(registered[name])
+        source['editable'] &= not manifest_redacted and source['sha256'] == current_sha
+        source['sha256'] = current_sha
+    log = registered['build.log']
     source_binding = digest(json_bytes({'log': item['sha256'], 'snapshot': snapshot_record['sha256']}))
-    diagnosis = classify(config, log, snapshot, source_binding, clang_release)
-    inputs['diagnosis.json'] = json_bytes(diagnosis)
-    fields = evidence_fields(build_id, package, snapshot.get('task_notice_interface', []))
-    for raw in inputs.values():
-        verify_text(config, raw)
-    reference, context = make_adapter(config, config.output(item['path']), package, category)
-    task_body, rows = render(content_segments(log, files, fields, inputs, reference, context, category))
+    if digest(log) != item['sha256']:
+        source_binding = digest(json_bytes({'registered': source_binding, 'task_log': digest(log)}))
+    diagnosis = classify(config, log, {} if manifest_redacted else snapshot, source_binding, clang_release)
+    raw_diagnosis = json_bytes(diagnosis)
+    diagnosis_input = {'diagnosis.json': raw_diagnosis}
+    screen(diagnosis_input)
+    fields = evidence_fields(build_id, package, [] if manifest_redacted else snapshot.get('task_notice_interface', []))
+    screen({'registered-fields': json_bytes(fields)}, redactable=False)
+    if digest(log) == item['sha256']:
+        reference, context = make_adapter(config, config.output(item['path']), package, category)
+    else:
+        temporary_root = config.output('tmp/analysis-tools')
+        temporary_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='redacted-', dir=temporary_root) as temporary:
+            copy = atomic_write(temporary, 'build.log', log)
+            reference, context = make_adapter(config, config.output(copy['path']), package, category)
+    rendered_inputs = {'analyzer-json': json_bytes(reference), 'patch-suggest-context': context}
+    screen(rendered_inputs)
+
+    if diagnosis_input['diagnosis.json'] != raw_diagnosis:
+        diagnosis = {'family_state': 'unverified', 'locations': [], 'redactions': redactions}
+        diagnosis_document = redacted_json_document(diagnosis_input['diagnosis.json'], diagnosis)
+    else:
+        if redactions:
+            diagnosis['redactions'] = redactions
+        diagnosis_document = json_bytes(diagnosis)
+    inputs = {**registered, **templates, 'diagnosis.json': diagnosis_document}
+    screen({'diagnosis.json': diagnosis_document}, redactable=False)
+    task_body, rows = render(content_segments(log, files, fields, inputs, rendered_inputs['analyzer-json'],
+                                              rendered_inputs['patch-suggest-context'], category))
     validate_segments(task_body, rows, inputs, fields)
     segments = json_bytes(rows)
-    for raw in (task_body, segments):
-        verify_text(config, raw)
+    screen({'TASK.md': task_body, 'segments.json': segments}, redactable=False)
     rules_version = digest(inputs['team-rules.md'])
     binding = task_input_digest(item['sha256'], snapshot_record['sha256'], digest(segments), rules_version)
+    if redactions:
+        binding = digest(json_bytes({'registered_binding': binding,
+                                    'task_copies': {name: digest(raw) for name, raw in inputs.items()}}))
     prior = [e['payload'] for e in store.events(build, kinds=['analysis_prepared'])
              if e['payload']['package'] == package and e['payload']['task_input_digest'] == binding]
     if prior and not force_new:
@@ -253,7 +312,7 @@ def build_task(config, store, build, build_id, item, category, snapshot_record, 
     task = {'build': build, 'build_id': build_id, 'package': package, 'task_id': task_id,
             'task_input_digest': binding, 'attempt': attempt, 'directory': folder,
             'inputs': registered, 'fields': fields, 'editable_sources': files,
-            'final_log': item, 'snapshot': snapshot_record, 'mode': snapshot['mode'],
+            'final_log': item, 'snapshot': snapshot_record, 'mode': '仅诊断' if manifest_redacted else snapshot['mode'],
             'rules_version': rules_version, 'clang_release': clang_release, 'diagnosis': diagnosis, 'skill': skill}
     ctx = command_context('analyze.prepare')
     event = append_retry(store, ctx, 'analysis_prepared', task, store.head(), retry=True)
@@ -293,6 +352,11 @@ def prepare(config, build, build_id, log, *, snapshot_path=None, force_new=False
             raise FlowError(6, 'failed_package_receipt_required')
         snapshot_record, snapshot = snapshot_registration(config, store, build, item['key'],
                                                           item['sha256'], snapshot_path)
-        return build_task(config, store, build, build_id, item, package['category'],
-                          snapshot_record, snapshot, force_new=force_new,
-                          clang_release=version_source(config, build, primary))
+        try:
+            return build_task(config, store, build, build_id, item, package['category'],
+                              snapshot_record, snapshot, force_new=force_new,
+                              clang_release=version_source(config, build, primary))
+        except FlowError as error:
+            if error.reason == BLOCKED:
+                record_block(config, store, command_context('analyze.prepare'), build, error.details['finding'])
+            raise

@@ -7,13 +7,14 @@ from vd_cosmos_core.diagnosis import import_family
 from vd_cosmos_core.submit_terminal import ancestors_allowed
 from vd_cosmos_core.read_ops import make_reader
 from vd_cosmos_core.analysis_result import accept_result
+from vd_cosmos_core.analysis_projection import redact_credential_hits
 from vd_cosmos_core.task_package import prepare
 from vd_cosmos_core.export import check_content
 from vd_cosmos_core.files import json_bytes
 from .api import create_snapshot
 from .real_inputs import prepare_real_inputs
 
-COMMANDS = ['snapshot', 'prepare', 'accept', 'import-diagnosis-families', 'prepare-inputs']
+COMMANDS = ['snapshot', 'prepare', 'accept', 'import-diagnosis-families', 'prepare-inputs', 'redact-credential-hits']
 
 
 def main(argv=None):
@@ -38,12 +39,17 @@ def main(argv=None):
             parser.add_argument('--manifest')
             parser.add_argument('--package')
             parser.add_argument('--arch')
+            parser.add_argument('--confirm')
             parser.add_argument('--log')
             parser.add_argument('--expected-event', type=int)
             parser.add_argument('--tickets-override')
             args = parser.parse_args(argv)
             config = load_config(args.config)
-            if args.command == 'prepare-inputs':
+            if args.command == 'redact-credential-hits':
+                if not args.round or not args.package or not args.arch:
+                    raise FlowError(2, 'analysis_redaction_identity_required')
+                result = redact_credential_hits(config, args.round, args.package, args.arch, args.confirm)
+            elif args.command == 'prepare-inputs':
                 if not args.build_id or args.backend == 'fixture' or args.manifest or args.tickets_override:
                     raise FlowError(2, 'prepare_inputs_real_build_required')
                 result = prepare_real_inputs(config, args.build_id, args.hub_id)
