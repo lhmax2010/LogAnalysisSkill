@@ -15,7 +15,7 @@ def build_key(reader):
 def parsing_digest(config):
     cosmos = config.raw['cosmos']
     keys = ('archs', 'regular_archs', 'report_markers', 'header_must_match',
-            'detail_table_title_prefix', 'status_source', 'index_link_regex')
+            'detail_table_title_prefix', 'status_source', 'index_link_regex', 'branch_markers', 'implicit_packages')
     return digest(json_bytes({'cosmos': {k: cosmos.get(k) for k in keys},
         'poll': {k: config.raw['poll'][k] for k in ('interval_s', 'settle_s')}, 'parser': parser_digest()}))
 

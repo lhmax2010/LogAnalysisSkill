@@ -192,7 +192,8 @@ class Driver:
     def operate(self,args,request,context,confirm,reader_factory):
         self.gate=Gate(self.config,rehearse=args.rehearse,local_origin=self.local_origin)
         try:
-            result=submit_flow.execute(self.config,request,self.session,context,self,confirm,reader_factory,rehearse=args.rehearse)
+            result=submit_flow.execute(self.config,request,self.session,context,self,confirm,reader_factory,rehearse=args.rehearse,
+                                       submit_reason=None if args.rehearse else getattr(args, 'reason', None))
             self._check_pause_fault()
             return dict(result,**self._operation_evidence())
         except FlowError as error:

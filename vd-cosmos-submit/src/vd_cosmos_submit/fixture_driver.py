@@ -11,7 +11,8 @@ class FixtureDriver:
         self.config=config;self.session=session;self.data=json.loads(config.source(path).read_text()).get('browser')
         if not isinstance(self.data,dict):raise FlowError(2,'browser_fixture_required')
         self.snap=copy.deepcopy(self.data['snapshot']);self.closed=False
-    def operate(self,args,request,context,confirm,reader_factory):return submit_flow.execute(self.config,request,self.session,context,self,confirm,reader_factory,rehearse=args.rehearse)
+    def operate(self,args,request,context,confirm,reader_factory):return submit_flow.execute(self.config,request,self.session,context,self,confirm,reader_factory,rehearse=args.rehearse,
+                                       submit_reason=None if args.rehearse else getattr(args, 'reason', None))
     def open(self,expose,confirm):
         expose()
         if self.data.get('page') in {'login','unknown','crash'}:raise FlowError(5,'fixture_page_unavailable')

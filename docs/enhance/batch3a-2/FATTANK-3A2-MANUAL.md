@@ -27,6 +27,34 @@ nice -n 19 bash "$repo/vd-cosmos-core/scripts/verify_b3a2_real.sh" \
 
 C 验收命令仅读取同一数据根已登记的工件，并在 `verification/b3a2-*/` 中验证分段清单、接收手写 fixture。它只验证日志、快照及其登记源文件都有效的包。部分包通过时返回 0 和 `verdict: PARTIAL`，并逐包列出缺项。失败时查看 `details.candidate_count`、`details.packages` 和 `details.next_command`。构建号对应多个实例时，从 `details.next_commands` 挑选已核实的构建键，不自动选择。回贴 stdout 中的结论和证据路径即可。
 
+工具提交的旧轮次可在同一数据根继续。把经过核对的系统加包写到本机配置，示例如下。包键以单斜杠开头，省略分支标记、`/...` 与修订号。
+
+```json
+{
+  "cosmos": {
+    "implicit_packages": {
+      "x86_64": ["/fixture/tree/host-tools/example"]
+    }
+  }
+}
+```
+
+将上述字段合并到现有 `cosmos` 对象。将 `N` 换成待恢复构建号，部署本次审核通过的提交后运行以下流程。
+
+```bash
+build=N
+nice -n 19 "$run/venv/bin/python" "$repo/vd-cosmos-workflow/scripts/run.py" loop \
+  --config "$config" --build-id "$build" --max-ticks 3
+nice -n 19 "$run/venv/bin/python" "$repo/vd-cosmos-workflow/scripts/run.py" status \
+  --config "$config" --build-id "$build"
+nice -n 19 "$run/venv/bin/python" "$repo/vd-fix-analyze/scripts/run.py" prepare-inputs \
+  --config "$config" --build "$build"
+nice -n 19 bash "$repo/vd-cosmos-core/scripts/verify_b3a2_real.sh" \
+  "$expected" --config "$config" --build "$build"
+```
+
+等 status 显示结果已拉取后执行准备命令。工具提交分支只复用已登记的最终日志，并登记清单和快照。C 读取同一组工件。需要生成正式任务时，在准备完成后继续同一条 workflow loop，每次 tick 生成一个待处理任务包。
+
 ## 2. 准备正式任务
 
 workflow tick 在最终日志和可靠来源已登记时逐个组包。也可为单个失败包手工准备，`round` 是状态库中的 64 字符构建摘要，`build` 是构建号，`log` 和可选 `snapshot` 是回执登记的数据根内路径。

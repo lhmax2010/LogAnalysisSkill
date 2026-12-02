@@ -116,6 +116,22 @@ class B2bTests(B1Case):
         self.fails(6,flow.intent,self.config,r,s,CTX,None,{})
         flow.intent(self.config,changed,s,CTX,None,{})
         self.fails(6,flow.intent,self.config,model.read(self.config,r['request_id']),s,CTX,None,{})
+    def test_real_outcome_preserves_reused_request_reason_and_digest(self):
+        r, session, driver = self.setup_flow()
+        reused = model.create_request(self.config, CTX, self.form(), 'fixture real submit reason')
+        self.assertEqual(reused['request_id'], r['request_id'])
+        self.config.raw['submit']['property_map_confirmed'] = True
+        with patch('vd_cosmos_core.submit_flow.wire_values', return_value={}):
+            result = flow.execute(self.config, reused, session, CTX, driver, lambda _: r['digest'][:12],
+                                  self.reader, rehearse=False, submit_reason='fixture real submit reason')
+        self.assertEqual(result['status'], 'accepted')
+        saved = model.read(self.config, r['request_id'])
+        self.assertEqual((saved['reason'], saved['submit_reason'], saved['digest']),
+                         ('fixture', 'fixture real submit reason', r['digest']))
+        with EventStore(self.config.data_root) as store:
+            outcomes = store.events(kinds=['submit_outcome'])
+        self.assertEqual(outcomes[-1]['payload']['changes']['submit_reason'], 'fixture real submit reason')
+
     def test_result_crash_is_uncertain_no_second_click(self):
         r,s,d=self.setup_flow();d.status='crash';self.config.raw['submit']['property_map_confirmed']=True
         with patch('vd_cosmos_core.submit_flow.wire_values',return_value={}):

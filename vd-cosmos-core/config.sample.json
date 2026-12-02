@@ -55,6 +55,7 @@
       "BUILD_CONF",
       "PRODUCT_REPOS"
     ],
+    "implicit_packages": {},
     "branch_markers": [
       "[INT]",
       "[FET]",

@@ -106,6 +106,19 @@ def load_config(path):
                 raise ValueError()
         if not set(cosmos["archs"]) <= set(cosmos["regular_archs"]):
             raise ValueError()
+        implicit = cosmos.setdefault('implicit_packages', {})
+        if not isinstance(implicit, dict) or not implicit.keys() <= set(cosmos['regular_archs']):
+            raise ValueError()
+        for keys in implicit.values():
+            if (not isinstance(keys, list)
+                    or any(not isinstance(key, str) or not re.fullmatch(r'(?:/[^/\s@#*\\]+)+', key)
+                           or '...' in key
+                           or any(part in {'.', '..'} or part in cosmos.get('branch_markers', [])
+                                  for part in key[1:].split('/'))
+                           or any(ord(ch) < 32 or ord(ch) == 127 for ch in key)
+                           for key in keys)
+                    or len(keys) != len(set(keys))):
+                raise ValueError()
         if not {"profile", "build_conf", "base", "product"} <= set(cosmos["header_must_match"]):
             raise ValueError()
         for key in ("report", "summary", "expansion", "export"):

@@ -7,7 +7,7 @@ from .submit_browser_contract import DEFAULT_CONTROLS, enforce_policy, ks_record
 from .submit_config import PROPERTIES
 from .submit_terminal import confirmation_error
 
-def intent(config,request,session,context,H_pre,clock):
+def intent(config,request,session,context,H_pre,clock, *, submit_reason=None):
     with model.lock(config,request['request_id']):
         with EventStore(config.data_root) as store, store.transaction():
             events=store.events();all_requests=model.requests(events);r=all_requests.get(request['request_id'])
@@ -18,10 +18,14 @@ def intent(config,request,session,context,H_pre,clock):
             history=[x for x in all_requests.values() if x['digest']==r['digest'] and model.was_submitted(x)]
             if history and r['previous_request']!=history[-1]['request_id']:raise FlowError(6,'duplicate_round')
             at=time.time();payload={'click_time':at,'H_pre':H_pre,'click_clock':clock}
-            store.append_batch(context,[dict(kind='click_intent',payload=payload,request_id=r['request_id'],operation_id=session['operation_id']),dict(kind='submit_outcome',payload={'changes':payload},request_id=r['request_id'])],store.head())
+            outcome = dict(payload)
+            if submit_reason is not None:
+                model.ensure_safe(config, submit_reason)
+                outcome['submit_reason'] = submit_reason
+            store.append_batch(context,[dict(kind='click_intent',payload=payload,request_id=r['request_id'],operation_id=session['operation_id']),dict(kind='submit_outcome',payload={'changes':outcome},request_id=r['request_id'])],store.head())
     return model.read(config,request['request_id'])
 
-def execute(config,request,session,context,driver,confirm,reader_factory,*,rehearse):
+def execute(config,request,session,context,driver,confirm,reader_factory,*,rehearse,submit_reason=None):
     clicked=False
     try:
         enforce_policy(request['form'])
@@ -67,7 +71,7 @@ def execute(config,request,session,context,driver,confirm,reader_factory,*,rehea
         expected = wire_values(config, final, request['form'])
         if ks_recorder_evidence(final) != recorder['after']:
             raise FlowError(5, 'form_changed_before_click')
-        request=intent(config,request,session,context,H_pre,clock);clicked=True
+        request=intent(config,request,session,context,H_pre,clock,submit_reason=submit_reason);clicked=True
         status=driver.release(expected,final['hidden'])
         if status not in {'accepted','rejected','blocked_before_send'}:status='uncertain'
         result=model.record_outcome(config,request['request_id'],context,status,click_time=request['click_time'],click_clock=clock,H_pre=H_pre)

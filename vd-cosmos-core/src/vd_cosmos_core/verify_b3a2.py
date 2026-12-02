@@ -17,7 +17,8 @@ from .errors import FlowError
 from .files import atomic_write, digest, json_bytes
 from .receipts import logs_valid
 from .state import EventStore
-from .registered_logs import failed_packages, is_log_event, package_identity, registrations, read_registration
+from .registered_logs import failed_packages, is_log_event, latest_workflow_logs, package_identity, registrations, read_registration
+from .submit_projection import apply as apply_binding, bound_request, managed_request
 from .task_package import build_task, checked_file, checked_task, snapshot_registration, verify_text
 
 
@@ -42,11 +43,13 @@ def copy_database(config, scratch):
 
 def locate_logs(config, source, build_id, selected=None):
     observations, logs, seen_log, rejected = {}, {}, set(), set()
-    for event in registrations(source, selected):
+    managed = managed_request(source, build_id) is not None
+    for event in registrations(source, selected, include_stopped=managed):
         key = event['payload']['build']
         if key in observations and key in logs:
             continue
-        latest_log = is_log_event(event) and key not in seen_log
+        latest_log = (is_log_event(event) and key not in seen_log
+                      and (not managed or event['kind'] == 'workflow_result'))
         if latest_log:
             seen_log.add(key)
         try:
@@ -65,12 +68,17 @@ def locate_logs(config, source, build_id, selected=None):
             logs[key] = receipt
     if len(observations) != 1:
         raise FlowError(6, 'analysis_verifier_unique_build_required',
-                        candidate_count=len(observations), build_keys=sorted(observations), packages=[])
+                        candidate_count=len(observations), build_keys=sorted(observations), packages=[],
+                        tool_managed=managed)
     build, observation = next(iter(observations.items()))
     expected = failed_packages(observation)
     receipt = logs.get(build)
+    if managed:
+        receipt = (latest_workflow_logs(config, source, build, apply_binding(config, source, build, observation.copy()))
+                   if bound_request(config, source, build) else None)
     inputs, usable = audit_inputs(config, source, build, observation, receipt, expected)
-    details = {'candidate_count': 1, 'build_key': build, 'packages': inputs}
+    details = {'candidate_count': 1, 'build_key': build, 'packages': inputs, 'tool_managed': managed,
+               'workflow_logs_ready': managed and receipt is not None}
     if build in rejected:
         raise FlowError(4, 'analysis_verifier_latest_log_registration_invalid', **details)
     if not usable:
@@ -149,6 +157,10 @@ def remediation(config_path, commit, build_id, details):
     keys = details.get('build_keys', [])
     if len(keys) > 1:
         return {'next_commands': {key: shlex.join([*verifier, key]) for key in keys}}
+    if details.get('tool_managed') and not details.get('workflow_logs_ready'):
+        loop = ['nice', '-n', '19', sys.executable, str(repo / 'vd-cosmos-workflow/scripts/run.py'),
+                'loop', '--config', config_path, '--build-id', build_id, '--max-ticks', '3']
+        return {'next_command': shlex.join(loop)}
     return {'next_command': prep}
 
 

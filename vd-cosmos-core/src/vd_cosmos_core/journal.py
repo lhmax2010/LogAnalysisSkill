@@ -31,13 +31,17 @@ def write_inbox(store, config):
     return atomic_write(config.data_root, 'inbox.md', ('\n'.join(lines) + '\n').encode())
 
 
+def todo_key(build_key, todo):
+    identity = {'build': build_key, 'arch': todo.get('arch'), 'reason': todo['reason'],
+                'basis_version': todo.get('basis_version', 'unversioned')}
+    return digest(json_bytes(identity))
+
+
 def write_todos(store, context, expected, build_key, todos, config, *, retry=False, heartbeat_retry=False):
     seen = {e['payload'].get('todo_key') for e in store.events(build_key, kinds=['inbox_opened'])}
     for original in todos:
         todo = sorted_body(original)
-        identity = {'build': build_key, 'arch': todo.get('arch'), 'reason': todo['reason'],
-                    'basis_version': todo.get('basis_version', 'unversioned')}
-        key = digest(json_bytes(identity))
+        key = todo_key(build_key, todo)
         if key not in seen:
             expected = append_retry(store, context, 'inbox_opened', {'todo_key': key, 'todo': todo, 'build': build_key}, expected, retry=retry, heartbeat_retry=heartbeat_retry)
             seen.add(key)

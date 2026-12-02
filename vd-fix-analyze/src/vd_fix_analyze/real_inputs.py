@@ -1,4 +1,4 @@
-"""Register the inputs of an existing manually submitted failed build."""
+"""Register snapshots for failed builds, reusing workflow logs for managed builds."""
 import re
 import time
 
@@ -8,20 +8,14 @@ from vd_cosmos_core.export import check_content
 from vd_cosmos_core.files import json_bytes, load_json
 from vd_cosmos_core.read_ops import make_reader, register_read
 from vd_cosmos_core.receipts import logs_valid, report_digests
-from vd_cosmos_core.registered_logs import failed_packages, package_identity, registrations, read_registration
-from vd_cosmos_core.submit_model import requests
+from vd_cosmos_core.registered_logs import failed_packages, latest_workflow_logs, package_identity, registrations, read_registration
+from vd_cosmos_core.locks import OperationLock
+from vd_cosmos_core.state import EventStore
+from vd_cosmos_core.submit_projection import apply as apply_binding, bound_request, managed_request
 from vd_cosmos_core.task_package import checked_file
 from vd_cosmos_core.versions import build_key
 
 from .api import create_snapshot
-
-
-def check_registration(store, build, hub):
-    for request in requests(store.events()).values():
-        bindings = [request.get('binding') or {}, *request.get('binding_history', [])]
-        if (any(str(item.get('build_id')) == build for item in bindings)
-                or hub and str(request.get('hub_id')) == hub):
-            raise FlowError(4, 'prepare_inputs_tool_managed_build', build_id=build)
 
 
 def check_terminal(observation):
@@ -103,17 +97,28 @@ def prepare_real_inputs(config, build, hub_id=None, *, reader_factory=None, deta
     hub = detail.get('hub_id')
     if hub_id and hub_id != hub:
         raise FlowError(4, 'prepare_inputs_hub_mismatch', build_id=build)
-    if not detail['ended']:
-        raise FlowError(6, 'prepare_inputs_terminal_not_verified')
-
     reader = reader_factory()
     key = build_key(reader)
 
-    def manual_only(store):
-        check_registration(store, build, hub)
+    def managed_logs(store):
+        owner = managed_request(store, build, hub)
+        if owner is None:
+            return None
+        bound = bound_request(config, store, key)
+        if not bound or (hub and bound.get('hub_id') not in (None, hub)):
+            raise FlowError(4, 'prepare_inputs_tool_managed_build', build_id=build)
+        observation = apply_binding(config, store, key, reader.observe(reader.build_ref))
+        receipt = latest_workflow_logs(config, store, key, observation)
+        if receipt is None:
+            raise FlowError(6, 'prepare_inputs_workflow_final_logs_required', build_id=build)
+        return observation, receipt
 
     def observe_before_fetch(store):
-        manual_only(store)
+        if managed_request(store, build, hub):
+            # A concurrent binding must never turn the manual path into a fetch.
+            raise FlowError(4, 'prepare_inputs_tool_managed_build', build_id=build)
+        if not detail['ended']:
+            raise FlowError(6, 'prepare_inputs_terminal_not_verified')
         observation = reader.observe(reader.build_ref)
         check_terminal(observation)
         return observation
@@ -142,15 +147,21 @@ def prepare_real_inputs(config, build, hub_id=None, *, reader_factory=None, deta
             return None
         return None
 
-    _, observation = register_read(config, reader, 'watch', 'observe',
-                                   precheck=observe_before_fetch, cached=observe_cache)
-    if not all(report.get('settled') for report in observation['reports'].values()):
-        sleep(config.raw['poll']['interval_s'])
-        reader = reader_factory()
+    with OperationLock(config.data_root, 'round', key), EventStore(config.data_root) as store:
+        existing = managed_logs(store)
+    if existing is not None:
+        observation, receipt = existing
+        fetch_result = None
+    else:
         _, observation = register_read(config, reader, 'watch', 'observe',
                                        precheck=observe_before_fetch, cached=observe_cache)
-    fetch_result, receipt = register_read(config, reader, 'fetch', 'logs', precheck=fetch_precheck,
-        cached=lambda store: cached_logs(config, store, key, observation), partial_logs=True)
+        if not all(report.get('settled') for report in observation['reports'].values()):
+            sleep(config.raw['poll']['interval_s'])
+            reader = reader_factory()
+            _, observation = register_read(config, reader, 'watch', 'observe',
+                                           precheck=observe_before_fetch, cached=observe_cache)
+        fetch_result, receipt = register_read(config, reader, 'fetch', 'logs', precheck=fetch_precheck,
+            cached=lambda store: cached_logs(config, store, key, observation), partial_logs=True)
     if receipt.get('exit_code', 0):
         raise FlowError(receipt['exit_code'], 'prepare_inputs_final_logs_required', build_id=build)
     expected = failed_packages(observation)
@@ -175,7 +186,8 @@ def prepare_real_inputs(config, build, hub_id=None, *, reader_factory=None, deta
         return prior if prior.get('source') == 'variables_page' else None
 
     if usable:
-        register_read(config, reader, 'fetch', 'base-list', precheck=fetch_precheck,
+        register_read(config, reader, 'fetch', 'base-list',
+                      precheck=managed_logs if existing is not None else fetch_precheck,
                       cached=use_verified_base_list)
     rows = []
     for identity, expected_package in expected.items():

@@ -100,3 +100,11 @@
 增加天数及省略秒的紧凑格式。列表中的空值、占位符和无法解析的行给出空耗时。无法解析的行保留构建号和有界脱敏形状。时区样本跳过不可用行，doctor 汇报跳过数量和形状，无样本按既有“页面时区未验证”返回 3。已结束构建详情仍拒绝空值或异常格式，错误带位置与形状。
 
 回归：`test_durations_with_days_or_without_seconds`、`test_duration_listing_continues_and_skips_only_unusable_running_samples`、`test_watched_running_summary_can_be_empty_ended_summary_stays_strict`、`test_doctor_reports_shapes_when_all_duration_samples_are_skipped`。
+
+## B3a2.6 工具提交轮次恢复与分析输入
+
+- 工具提交绑定对 x86_64 优先用非空的 x86 覆写，其余沿用主清单。只有当前架构显式登记的缺失非 shelve 行可作为系统加包，并单独记录到 `implicit_rows`。已列在输入中的包继续严格核对路径和 CL，重复与 shelve 差异仍拒绝。
+- 待办包含差异类别、可确定的包键和架构，缺失及多余集合各限 20。旧停止状态保持到一次新观察证明绑定恢复，报告摘要不变也能继续。停止时 status 显示当前监控待办。
+- 工具提交只使用 workflow 已登记的最终日志。准备命令按当前绑定、构建键、报告摘要、终态依据及日志文件和 sidecar 完整性验证回执，沿用原有清单与只读 P4 快照路径。C 共用这套日志校验和既有快照登记，新状态不另存一份日志。工具提交缺日志时回报 workflow loop。
+- 实提交的 `submit_reason` 在点击意图和结果登记中保留，原请求 `reason` 与摘要不变。submit watch 保留两个字段，workflow status 分别显示请求和实提交理由。
+- `test_batch3a26` 覆盖三个系统加包、错误架构、CL 和 shelve 拒绝、x86 覆写、配置与差异诊断，以及原轮次停机、恢复、日志复用、快照、正式任务生成和 C 验证。实提交原因回归见 `test_real_outcome_preserves_reused_request_reason_and_digest`。

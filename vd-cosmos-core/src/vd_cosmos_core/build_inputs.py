@@ -44,7 +44,7 @@ def parse_list(text, markers, *, shelved=False):
         path, cl = match.groups()
         key = package_key(path, markers)
         if key in entries:
-            raise mismatch('duplicate_package_key', line_number=number)
+            raise mismatch('duplicate_package_key', package_key=key, line_number=number)
         entries[key] = {'package_key': key, 'path': path, 'root': package_root(path),
                         'cl': cl, 'shelve': shelved, 'line_number': number, 'raw': line,
                         'notation': '@=' if '@=' in line else '@'}
@@ -58,33 +58,49 @@ def mismatch(kind, **details):
         'message': '构建输入与报告不符', 'difference': kind, **details})
 
 
-def compare_lists(base_text, shelve_text, reports, markers):
+def compare_lists(base_text, shelve_text, reports, markers, *, arch_base_text=None, implicit_packages=None):
     base = parse_list(base_text, markers)
+    bases = {arch: parse_list(text, markers) for arch, text in (arch_base_text or {}).items()}
     shelves = parse_list(shelve_text, markers, shelved=True) if shelve_text is not None else None
-    rows = {}
+    rows, expected, implicit_rows, used_base = {}, {}, [], set()
     for arch, report in reports.items():
-        seen = set()
+        arch_base = bases.get(arch, base)
+        allowed = set((implicit_packages or {}).get(arch, []))
+        seen, absent = set(), []
         for row in report.get('input_rows', []):
             key = package_key(row['path'], markers)
-            value = (row['path'], str(row['cl']), bool(row['shelve']))
-            if key in seen or (key in rows and rows[key] != value):
-                raise mismatch('report_duplicate_or_ambiguous', arch=arch)
+            path, cl, shelve = row['path'], str(row['cl']), bool(row['shelve'])
+            value = (path, cl, shelve)
+            identity = (arch if arch in bases else None, key)
+            if key in seen or (identity in rows and rows[identity] != value):
+                raise mismatch('report_duplicate_or_ambiguous', arch=arch, package_key=key)
             seen.add(key)
-            rows[key] = value
+            rows[identity] = value
+            if key not in arch_base:
+                if key in allowed and not shelve:
+                    implicit_rows.append({'package_key': key, 'path': path, 'cl': cl, 'arch': arch})
+                else:
+                    absent.append(key)
+                continue
+            if arch not in bases:
+                used_base.add(key)
+            if not shelve and (arch_base[key]['path'], arch_base[key]['cl']) != (path, cl):
+                raise mismatch('non_shelve_row_differs', arch=arch, package_key=key)
+            if shelve:
+                expected.setdefault((key, path, cl), arch)
+        if absent:
+            raise mismatch('missing_base_package', arch=arch, package_key=absent[0], missing=absent[:20])
     if not rows:
         raise mismatch('report_inputs_missing')
-    for key, (path, cl, shelve) in rows.items():
-        if key not in base:
-            raise mismatch('missing_base_package', package_key=key)
-        if not shelve and (base[key]['path'], base[key]['cl']) != (path, cl):
-            raise mismatch('non_shelve_row_differs', package_key=key)
-    expected = {(key, path, cl) for key, (path, cl, sh) in rows.items() if sh}
     if shelves is not None:
         actual = {(key, e['path'], e['cl']) for key, e in shelves.items()}
-        if actual != expected:
-            raise mismatch('shelve_list_differs', missing=sorted(expected-actual), extra=sorted(actual-expected))
-    return {'base': base, 'shelve': shelves, 'extra_base_packages': sorted(set(base)-set(rows)),
-            'shelve_list_verified': shelves is not None,
+        missing, extra = sorted(expected.keys() - actual), sorted(actual - expected.keys())
+        if missing or extra:
+            first = (missing or extra)[0]
+            raise mismatch('shelve_list_differs', package_key=first[0], arch=expected.get(first),
+                           missing=missing[:20], extra=extra[:20])
+    return {'base': base, 'shelve': shelves, 'extra_base_packages': sorted(set(base)-used_base),
+            'implicit_rows': implicit_rows, 'shelve_list_verified': shelves is not None,
             'note': '逐项核对通过' if shelves is not None else '人工绑定 base、未取得原始 shelve 清单'}
 
 
@@ -92,7 +108,7 @@ def variable_names(config):
     return set(VARIABLES)|{prefix+'_'+arch for arch in config.raw['cosmos']['archs'] for prefix in ('PACKAGE_LIST','SHELVE_LIST')}
 
 
-def compare_arch_lists(values,reports,markers):
+def compare_arch_lists(values,reports,markers, *, implicit_packages=None):
     total=parse_list(values['PACKAGE_LIST'],markers)
     architecture={};union=set()
     for arch,report in reports.items():
@@ -104,7 +120,7 @@ def compare_arch_lists(values,reports,markers):
             # The total fallback may include rows for other architectures.
             keys={package_key(row['path'],markers) for row in report.get('input_rows',[])}
             shelf_text='\n'.join(e['raw'] for k,e in parse_list(shelf_text,markers,shelved=True).items() if k in keys)
-        compared=compare_lists(values[base_name],shelf_text,{arch:report},markers)
+        compared=compare_lists(values[base_name],shelf_text,{arch:report},markers, implicit_packages=implicit_packages)
         union.update((key,entry['path'],entry['cl']) for key,entry in compared['base'].items())
         architecture[arch]={**compared,'base_variable':base_name,'shelve_variable':shelve_name,
             'fallback':fallback,'fallback_note':'回退到总清单' if fallback else None}
@@ -174,7 +190,7 @@ def freeze(config, key, values, reports, *, source, note=None):
     for text in values.values():
         if text is not None and not check_content(text.encode(), config)['allowed']:
             raise FlowError(4, 'build_input_credential_blocked')
-    compared = compare_arch_lists(values, reports, markers)
+    compared = compare_arch_lists(values, reports, markers, implicit_packages=config.raw['cosmos'].get('implicit_packages'))
     for entries in [compared['base'], compared['shelve'] or {}, *[v[k] or {} for v in compared['architectures'].values() for k in ('base','shelve')]]:
         for entry in entries.values():
             try:

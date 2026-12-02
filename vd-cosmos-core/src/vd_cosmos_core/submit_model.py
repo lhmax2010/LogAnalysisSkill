@@ -163,6 +163,8 @@ def record_outcome(config, request_id, context, status, *, now=None, click_time=
     if r['status'] != 'prepared': raise FlowError(6, 'request_already_processed')
     changed = dict(r, status=status, click_time=click_time, click_clock=click_clock or {}, H_pre=H_pre)
     changes = {k: changed[k] for k in ('status', 'click_time', 'click_clock', 'H_pre')}
+    if 'submit_reason' in r:
+        changes['submit_reason'] = r['submit_reason']
     if status == 'accepted':
         changes.update(mapping_pending=True, observation=task(changed, time.time() if now is None else now))
     return mutate(config, request_id, r['version'], context, changes, kind='submit_outcome')

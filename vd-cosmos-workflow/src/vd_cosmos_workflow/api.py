@@ -9,13 +9,13 @@ from vd_cosmos_core.analysis_projection import active_tasks, next_candidate, pre
 from vd_cosmos_core.commands import command_context
 from vd_cosmos_core.errors import FlowError
 from vd_cosmos_core.files import atomic_write, digest, json_bytes, load_json
-from vd_cosmos_core.journal import fingerprint, monitoring_fields, monitor_todos, write_todos, write_inbox
+from vd_cosmos_core.journal import fingerprint, monitoring_fields, monitor_todos, todo_key, write_todos, write_inbox
 from vd_cosmos_core.locks import OperationLock
 from vd_cosmos_core.observation import stopped
 from vd_cosmos_core.state import EventStore, append_retry
 from vd_cosmos_core.versions import build_key, evaluation
 from vd_cosmos_core.receipts import logs_valid
-from vd_cosmos_core.submit_projection import apply as apply_binding
+from vd_cosmos_core.submit_projection import apply as apply_binding, bound_request
 from vd_cosmos_core.stability import seconds
 from vd_cosmos_watch.api import observe
 from vd_cosmos_fetch.api import fetch_logs
@@ -48,7 +48,7 @@ def projection(config, store, key):
             state['abandoned'] = True
         if event['kind'] not in {'workflow_result', 'observation_recorded', 'observation_failed'}:
             continue
-        if payload.get('step') == 'observe' or event['command'] == 'watch.observe':
+        if (event['kind'] == 'workflow_result' and payload.get('step') == 'observe') or event['command'] == 'watch.observe':
             latest['observation'] = payload
         if (payload.get('step') == 'logs' or event['command'] == 'fetch.logs') and not payload.get('exit_code'):
             latest['logs'] = payload
@@ -60,9 +60,24 @@ def projection(config, store, key):
             state['todos'].append({'reason': 'artifact_unavailable', 'arch': field,
                                    'basis_version': payload.get('artifact', {}).get('sha256', payload.get('attempt'))})
     state['superseded'] = any(e['payload'].get('previous_build') == key for e in store.events(kinds=['bind']))
-    state['observation'] = apply_binding(config, store, key, state['observation'])
-    state['result_caution'] = (state['observation'] or {}).get('result_caution')
-    if not ready(state['observation']) or not logs_valid(config, state['logs'], state['observation']):
+    observation = state['observation']
+    # A stopped observation stays stopped until a fresh tick verifies recovery.
+    if (observation or {}).get('binding_input_check') != '绑定不一致':
+        observation = apply_binding(config, store, key, observation)
+    elif not any(todo.get('difference') for todo in observation.get('todos', [])
+                 if todo['reason'] == 'binding_inputs_mismatch'):
+        # Older artifacts omitted the difference. Add it if it can still be
+        # reconstructed without changing the recorded stopped phase.
+        prior = {**observation, 'todos': [todo for todo in observation.get('todos', [])
+                                         if todo['reason'] != 'binding_inputs_mismatch']}
+        checked = apply_binding(config, store, key, prior)
+        if checked.get('binding_input_check') == '绑定不一致':
+            observation = checked
+    state['observation'] = observation
+    state['result_caution'] = (observation or {}).get('result_caution')
+    if observation and stopped(observation):
+        state['phase'] = '停止推进'
+    elif not ready(observation) or not logs_valid(config, state['logs'], observation):
         state['phase'] = '构建中'
     if state['phase'] == '结果已拉取':
         state['analysis'] = active_tasks(config, store, key, state['logs'])
@@ -150,8 +165,11 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
                 data['request_evidence'] = error.details['request_evidence']
         except (OSError, UnicodeError, ValueError, KeyError, TypeError):
             data = {'exit_code': 5, 'error': 'workflow_action_failed', 'todos': []}
+        binding_recovered = False
         if step == 'observe':
             data['evaluation'] = evaluation(reader, data)
+            binding_recovered = ((previous or {}).get('binding_input_check') == '绑定不一致'
+                                 and data.get('binding_input_check') == '一致' and not stopped(data))
             if state.get('stopped_basis') and data.get('reports') and all(r.get('settled') for r in data['reports'].values()) and state['stopped_basis'] != fingerprint(data):
                 data.setdefault('todos', []).append({'reason': 'report_basis_changed', 'basis_version': fingerprint(data),
                     'message': '此前待办所依据的报告已变化，已重新判定'})
@@ -166,7 +184,8 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
                    'exit_code': code, 'artifact': artifact}
         if step == 'observe':
             payload.update(monitoring_fields(data))
-            payload['resolved_stopped_basis'] = any(t['reason']=='report_basis_changed' for t in data.get('todos', []))
+            payload['resolved_stopped_basis'] = binding_recovered or (
+                not stopped(data) and any(t['reason'] == 'report_basis_changed' for t in data.get('todos', [])))
             if phase == '结果已拉取':
                 payload['evaluation'] = evaluation(reader, data)
         if step in {'notify', 'analyze'}:
@@ -276,11 +295,22 @@ def status(config, reader=None):
     with EventStore(config.data_root) as store:
         if reader is None:
             return {'last_event_id': store.head()}
-        state = projection(config, store, build_key(reader))
-        if state['observation'] and state['completed_evaluation'] != evaluation(reader, state['observation']):
+        key = build_key(reader)
+        state = projection(config, store, key)
+        observation = state['observation'] or {}
+        if state['phase'] == '结果已拉取' and state['completed_evaluation'] != evaluation(reader, observation):
             state['phase'] = '构建中'
         analysis = state.get('analysis') if state['phase'] == '结果已拉取' else None
-        result = {'phase': state['phase'], 'last_event_id': store.head(), 'todos': state['todos']}
+        todos = state['todos']
+        if state['phase'] == '停止推进':
+            closed = {event['payload'].get('todo_key') for event in store.events(key, kinds=['inbox_closed'])}
+            for todo in monitor_todos(config, store, key, observation):
+                if todo_key(key, todo) not in closed:
+                    todos.append(todo)
+        result = {'phase': state['phase'], 'last_event_id': store.head(), 'todos': todos}
+        request = bound_request(config, store, key)
+        if request:
+            result.update(request_reason=request.get('reason'), submit_reason=request.get('submit_reason'))
         if analysis:
             result.update(analysis_phase=analysis['state'], analysis_tasks=task_counts(analysis))
         return result
