@@ -6,7 +6,7 @@ from vd_cosmos_core.errors import FlowError
 from vd_cosmos_core.diagnosis import import_family
 from vd_cosmos_core.submit_terminal import ancestors_allowed
 from vd_cosmos_core.read_ops import make_reader
-from vd_cosmos_core.analysis_result import accept_result
+from vd_cosmos_core.analysis_result import accept_result, validate_result
 from vd_cosmos_core.analysis_projection import redact_credential_hits
 from vd_cosmos_core.task_package import prepare
 from vd_cosmos_core.export import check_content
@@ -14,7 +14,7 @@ from vd_cosmos_core.files import json_bytes
 from .api import create_snapshot
 from .real_inputs import prepare_real_inputs
 
-COMMANDS = ['snapshot', 'prepare', 'accept', 'import-diagnosis-families', 'prepare-inputs', 'redact-credential-hits']
+COMMANDS = ['snapshot', 'prepare', 'accept', 'validate-result', 'import-diagnosis-families', 'prepare-inputs', 'redact-credential-hits']
 
 
 def main(argv=None):
@@ -58,10 +58,11 @@ def main(argv=None):
                 if not args.round or not args.family_file:
                     raise FlowError(2, 'diagnosis_import_identity_required')
                 result = {'artifact': import_family(config, args.round, args.family_file, args.primary_repodata)}
-            elif args.command == 'accept':
+            elif args.command in {'accept', 'validate-result'}:
                 if not args.round or not args.task or args.attempt is None:
                     raise FlowError(2, 'analysis_result_identity_required')
-                result = accept_result(config, args.round, args.task, args.attempt)
+                receiver = accept_result if args.command == 'accept' else validate_result
+                result = receiver(config, args.round, args.task, args.attempt)
             elif not args.build_id or not args.log:
                 raise FlowError(2, 'analysis_build_and_log_required')
             elif args.command == 'prepare':

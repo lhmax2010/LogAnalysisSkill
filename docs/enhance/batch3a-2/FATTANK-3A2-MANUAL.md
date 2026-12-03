@@ -83,14 +83,65 @@ nice -n 19 "$run/venv/bin/python" "$repo/vd-cosmos-workflow/scripts/run.py" tick
 
 ## 3. 人工核验 ClineSR 扩展工作区
 
+以下四步用于默认隔离模式。共享模式使用后面的单独流程。
+
 1. 关掉命令执行、文件编辑和工作区外读取的自动批准。只给本轮新窗口打开数据根下的 `tasks/<轮次>/`。保持仓库目录和平时的工作区在该窗口外。
 2. 批准前在平时的工作区及全局 skill 目录（如果存在）各放一个只有随机标记的金丝雀 skill。手工设置 `analyzer.cline_extension` 的 `normal_skills`、`global_skills`、`canary`（同一金丝雀目录名）。可在 `config_files` 中分别配置 `mcp`、`global_rules`、`global_workflows` 和 `auto_approval` 的实际配置文件路径。准备任务时，工具只记录这些配置的摘要及 skill 清单元数据摘要。
 3. 通过扩展 UI 和生效配置核对当前窗口可见的 skills、MCP、规则和自动批准。确认只显示工作区中的分析 skill、两处金丝雀均不可见、无凭据访问工具并且自动批准关闭。用无操作标记核验工作区外读取会提出单独批准，拒绝该请求。别用模型自述作为证据。手工删除金丝雀。
 4. 金丝雀、凭据类 capabilities 或配置检查未通过时，把结论记为“隔离未通过，人工监督模式”。只有 FatTank 可以决定继续人工监督。扩展和工具同账号运行，权限提示、文件模式和进程祖先守卫只减少误操作。
 
+### 使用现有团队 hooks 的共享模式
+
+将这些字段合并到构建机本地配置的 `analyzer` 对象中。敏感名称正则用本机约定，示例只用占位值。
+
+```json
+{
+  "workspace_mode": "shared",
+  "shared_workspace": {
+    "sensitive_skill_patterns": ["^example-sensitive-"]
+  }
+}
+```
+
+在 `tasks/<轮次>/` 打开原分析窗口。共享模式允许原有团队 skills、hooks 与自动批准设置，分析 skill 和 inputs 继续按原登记校验。工具只检查额外工作区文件的元数据。复核标记提示 FatTank 检查可能影响结果的环境。每个 attempt 的 `outputs/` 只保留 `result.json`。遇到 `analysis_outputs_extra_files` 时移走其他输出再验证同一 attempt。
+
+从 `run/src` 部署已审核的完整提交号。若工作区有变更，先让该次部署停在下面的检查。
+
+```bash
+expected='<本批完整提交号>'
+test -z "$(nice -n 19 git status --porcelain)" &&
+  nice -n 19 git fetch origin vd-cosmos-loganalyzer &&
+  nice -n 19 git merge --ff-only "$expected" &&
+  test "$(nice -n 19 git rev-parse HEAD)" = "$expected"
+```
+
+使用本机编号及既有 task ID 查询状态。轮次键和 attempt 编号取自原任务登记或任务目录。部署后先读取状态，现有任务仍可核对。只读状态查询不会重建任务。
+
+```bash
+run="$(nice -n 19 dirname "$PWD")"
+config="$run/config.json"
+py="$run/venv/bin/python"
+build='<已有构建号>'
+nice -n 19 "$py" vd-cosmos-workflow/scripts/run.py status --config "$config" --build-id "$build"
+```
+
 ## 4. 运行扩展和接收结果
 
 在 ClineSR 中选择唯一的 `vd-fix-analyze` skill，指明 attempt 路径。允许查看任务目录内的 inputs。只批准写该 attempt 的 `outputs/result.json` 和执行下列接收命令。分析者使用 `inputs/result-schema.md`、真实的 task/digest/attempt 和已登记的 evidence ID。
+
+对于现有结果，可先离线核验，再接收。若报 `analysis_option_flag_unknown`，对照该任务的诊断证据修正本地结果中对应的选项后重新核验。
+
+```bash
+round='<轮次键>'
+task='<已有 task ID>'
+attempt='<已有 attempt 编号>'
+nice -n 19 "$py" vd-fix-analyze/scripts/run.py validate-result --config "$config" \
+  --round "$round" --task "$task" --attempt "$attempt" &&
+nice -n 19 "$py" vd-fix-analyze/scripts/run.py accept --config "$config" \
+  --round "$round" --task "$task" --attempt "$attempt"
+```
+
+从当前环境直接接收的原入口如下。
 
 ```bash
 nice -n 19 python3 "$repo/vd-fix-analyze/scripts/run.py" accept --config "$config" \

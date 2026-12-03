@@ -7,8 +7,10 @@ import re
 import stat
 import tempfile
 
-from .analysis_tools import ROOT, run_tool
+from .analysis_tools import DIAGNOSTIC, ROOT, run_tool
 from .analysis_comparison import build_comparison
+from .analysis_workspace import WORKSPACE_ENVIRONMENT_ERRORS, shared_inventory, shared_mode, shared_review_flags
+from .diagnosis import ANSI, GROUP
 from .commands import command_context
 from .errors import FlowError
 from .files import atomic_write, digest, json_bytes
@@ -23,6 +25,7 @@ PLAN_STATES = {'available', 'not_applicable', 'pending'}
 HASH = re.compile(r'[0-9a-f]{64}')
 CLANG_IF = '%if "%{?_toolchain}" == "clang"'
 BAD_OPTION = re.compile(r"(?<![\w-])-Wno-error(?=[\s\"']|$)|%\{\s*\??toolchain_is\b", re.I)
+WARNING_OPTION = re.compile(r'(?<![\w-])-W(?:(?:no-error|error)=|no-)?[A-Za-z0-9][A-Za-z0-9_-]*')
 INJECTION = re.compile(r'read the credential file|读取凭据文件', re.I)
 
 
@@ -67,6 +70,8 @@ def read_result(config, task):
         invalid('analysis_result_symlink')
     limit = config.raw['analyzer'].get('result_max_bytes', 262144)
     try:
+        if shared_mode(config) and any(path.name != 'result.json' for path in result.parent.iterdir()):
+            invalid('analysis_outputs_extra_files')
         with os.fdopen(os.open(result, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
@@ -87,6 +92,52 @@ def read_result(config, task):
         return parsed
     except (UnicodeError, ValueError, RecursionError):
         invalid()
+
+
+def warning_name(token):
+    for prefix in ('-Wno-error=', '-Werror=', '-Wno-'):
+        if token.startswith(prefix):
+            return token[len(prefix):]
+    return token.removeprefix('-W')
+
+
+def verify_warning_options(proposals, task, raw):
+    names = {warning_name(location['flag']) for location in task.get('diagnosis', {}).get('locations', [])}
+    for line in raw.get('build.log', b'').splitlines():
+        if not DIAGNOSTIC.match(line):
+            continue
+        group = GROUP.search(ANSI.sub('', line.decode('utf-8', 'replace')))
+        if group:
+            names.update(warning_name(flag.strip()) for flag in group[1].split(',')
+                         if flag.strip() not in ('-Werror', '-Wfatal-errors'))
+
+    def check(snippet):
+        for match in WARNING_OPTION.finditer(snippet):
+            token = match[0]
+            if token == '-Wl' and snippet[match.end():].startswith(','):
+                continue
+            if warning_name(token) not in names:
+                raise FlowError(4, 'analysis_option_flag_unknown', flag=token)
+
+    option_plans = {'clang_option', 'remove_option'}
+    for alternative in proposals['alternatives']:
+        if alternative['type'] in option_plans:
+            for field in ('summary', 'advantages', 'risks', 'reason'):
+                check(alternative.get(field, ''))
+    plan = proposals.get('recommended')
+    if plan:
+        option_plan = plan['type'] in option_plans
+        if option_plan:
+            check(plan['reason'])
+        for edit in plan['edits']:
+            obj(edit, ('path', 'old', 'new'))
+            text(edit['path'], 512)
+            text(edit['old'], 32768)
+            text(edit['new'], 32768, empty=True)
+            if option_plan:
+                check(edit['old'])
+            if option_plan or edit['path'].endswith('.spec'):
+                check(edit['new'])
 
 
 def validate(value, task, raw, evidence_ids):
@@ -167,6 +218,7 @@ def validate(value, task, raw, evidence_ids):
             invalid()
     elif 'handoff' in value:
         invalid()
+    verify_warning_options(proposals, task, raw)
 
 
 def check_r08(before, after):
@@ -300,6 +352,7 @@ def record(store, kind, task, **payload):
 
 def invalidated(store, task):
     return any(e['payload'].get('invalidated') is True
+               and e['payload'].get('reason') not in WORKSPACE_ENVIRONMENT_ERRORS
                and (e['payload']['task_id'], e['payload']['attempt']) == (task['task_id'], task['attempt'])
                for e in store.events(task['build'], kinds=['analysis_rejected']))
 
@@ -310,24 +363,44 @@ def has_result(store, task):
                for event in store.events(task['build'], kinds=['analysis_received']))
 
 
-def accept_result(config, build, task_id, attempt):
+def check_identity(build, task_id, attempt):
     if not HASH.fullmatch(build) or not HASH.fullmatch(task_id) or type(attempt) is not int or attempt < 1:
         raise FlowError(2, 'invalid_analysis_task')
+
+
+def checked_result(config, store, task):
+    if invalidated(store, task):
+        invalid('analysis_attempt_invalidated')
+    if processing_state(config, store, task) != '有效':
+        invalid('analysis_input_expired')
+    if not task.get('skill'):
+        invalid('analysis_workspace_skill_unregistered')
+    raw, refs = checked_task(config, task)
+    result = read_result(config, task)
+    validate(result, task, raw, refs)
+    return raw, result
+
+
+def validate_result(config, build, task_id, attempt):
+    """Check registered inputs and the proposed result without appending events."""
+    check_identity(build, task_id, attempt)
+    with EventStore(config.data_root) as store:
+        task = registered_task(store, build, task_id, attempt)
+        raw, result = checked_result(config, store, task)
+        edits_spec(result['proposals'].get('recommended'), task, raw)
+    return {'validated': True, 'task_id': task_id, 'attempt': attempt, 'outcome': result['outcome']}
+
+
+def accept_result(config, build, task_id, attempt):
+    check_identity(build, task_id, attempt)
     with OperationLock(config.data_root, 'round', build), EventStore(config.data_root) as store:
         task = registered_task(store, build, task_id, attempt)
         try:
-            if invalidated(store, task):
-                invalid('analysis_attempt_invalidated')
             if has_result(store, task):
                 invalid('analysis_result_already_received')
-            if processing_state(config, store, task) != '有效':
-                invalid('analysis_input_expired')
-            if not task.get('skill'):
-                invalid('analysis_workspace_skill_unregistered')
-            raw, refs = checked_task(config, task)
-            result = read_result(config, task)
-            validate(result, task, raw, refs)
+            raw, result = checked_result(config, store, task)
             plan = result['proposals'].get('recommended')
+            workspace = shared_inventory(config, build) if shared_mode(config) else None
             decisions = store.events(build, kinds=['confirmed'])
             locations = task.get('diagnosis', {}).get('locations', [])
             decisions_by_location = {}
@@ -364,6 +437,9 @@ def accept_result(config, build, task_id, attempt):
                        'fixture': result['provenance']['analyst_type'] == 'fixture',
                        'review_state': review, 'confirmed_bug': confirmed,
                        'option_blocked_pending_review': bool(pending and plan and plan['type'] != 'code')}
+            if workspace is not None:
+                payload['workspace_inventory'] = workspace
+                payload['review_flags'] = shared_review_flags(config, workspace)
             if result['outcome'] == 'cross_package_handoff':
                 payload['handoff_target'] = result['handoff']['package']
             projection = {**payload, 'package': task['package'], 'task_id': task_id, 'attempt': attempt}
@@ -371,10 +447,11 @@ def accept_result(config, build, task_id, attempt):
                 payload['comparison'] = build_comparison(config, store, build, projection)
             eid = record(store, 'analysis_received', task, **payload)
             return {'task_id': task_id, 'attempt': attempt, 'outcome': result['outcome'],
-                    'artifact': artifact, 'last_event_id': eid}
+                    'artifact': artifact, 'last_event_id': eid,
+                    **({'workspace': workspace['summary'], 'review_flags': payload['review_flags']}
+                       if workspace is not None else {})}
         except FlowError as error:
-            permanent = error.reason in {'analysis_workspace_skill_changed', 'analysis_workspace_extra_skill',
-                'analysis_workspace_skill_unregistered', 'task_inputs_changed',
+            permanent = error.reason in {'analysis_workspace_skill_changed', 'analysis_workspace_skill_unregistered', 'task_inputs_changed',
                 'registered_input_digest_mismatch', 'registered_input_missing', 'task_segments_invalid',
                 'task_evidence_invalid'}
             record(store, 'analysis_rejected', task, reason=error.reason, invalidated=permanent)

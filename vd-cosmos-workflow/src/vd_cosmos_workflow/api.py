@@ -157,7 +157,7 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
                 count = len(state['logs']['logs'])
                 data = {'exit_code': 0, 'failed_package_count': count,
                         'todos': [{'reason': 'analysis_pending', 'count': count,
-                                   'basis_version': fingerprint(previous),
+                                   'basis_version': digest(json_bytes({'reports': fingerprint(previous), 'count': count})),
                                    'message': f'有 {count} 个失败包待分析'}]}
         except FlowError as error:
             if step == 'analyze' and expected_event is None:
@@ -224,6 +224,8 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
         if analysis and phase == '结果已拉取':
             analysis_fields = {'analysis_phase': analysis['state'], 'analysis_tasks': task_counts(analysis),
                                'analysis_handoffs': analysis['handoffs'],
+                               'workspace_blocked': analysis['workspace_blocked'],
+                               'analysis_shared_workspaces': analysis['shared_workspaces'],
                                'analysis_blocked': analysis['blocked'], 'analysis_redactions': analysis['redactions'],
                                'analysis_candidates_remaining': bool(next_candidate(
                                    config, store, key, {**state, 'observation': data if step == 'observe' else previous},
@@ -312,7 +314,9 @@ def status(config, reader=None):
         observation = state['observation'] or {}
         if state['phase'] == '结果已拉取' and state['completed_evaluation'] != evaluation(reader, observation):
             state['phase'] = '构建中'
-        analysis = state.get('analysis') if state['phase'] == '结果已拉取' else None
+        # Report existing tasks backed by the verified registered inputs
+        # while the evaluation still awaits a fresh observation after deploy.
+        analysis = state.get('analysis')
         todos = state['todos']
         if state['phase'] == '停止推进':
             closed = {event['payload'].get('todo_key') for event in store.events(key, kinds=['inbox_closed'])}
@@ -325,7 +329,9 @@ def status(config, reader=None):
             result.update(request_reason=request.get('reason'), submit_reason=request.get('submit_reason'))
         if analysis:
             result.update(analysis_phase=analysis['state'], analysis_tasks=task_counts(analysis),
-                          analysis_blocked=analysis['blocked'], analysis_redactions=analysis['redactions'])
+                          analysis_blocked=analysis['blocked'], analysis_redactions=analysis['redactions'],
+                          workspace_blocked=analysis['workspace_blocked'],
+                          analysis_shared_workspaces=analysis['shared_workspaces'])
             result['todos'].extend(analysis['blocked'] + analysis['redactions'])
         return result
 

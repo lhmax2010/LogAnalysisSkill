@@ -17,6 +17,7 @@ from .errors import FlowError
 from .files import digest, json_bytes
 from .build_inputs import validate_root
 from .export import check_content
+from .journal import P4_LISTING_MESSAGE
 
 
 _LISTING_OUTPUT_MAX = 256 * 1024 * 1024
@@ -278,7 +279,8 @@ class P4Adapter:
             return []
         records = result['records']
         if len(records) >= limit:
-            raise FlowError(5, 'p4_listing_limit')
+            raise FlowError(5, 'p4_listing_limit', todo={'reason': 'p4_listing_limit',
+                            'limit': limit, 'message': P4_LISTING_MESSAGE})
         prefix = depot_path(root) + '/'
         if any(not isinstance(r['depotFile'], str) or not r['depotFile'].startswith(prefix) for r in records):
             raise FlowError(5, 'p4_listing_outside_package')

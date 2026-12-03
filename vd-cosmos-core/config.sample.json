@@ -192,6 +192,8 @@
   "analyzer": {
     "python": null,
     "cline_extension": {},
+    "workspace_mode": "isolated",
+    "shared_workspace": {"sensitive_skill_patterns": []},
     "max_attempts": 2,
     "result_max_bytes": 262144,
     "snapshot_max_files": 20,

@@ -3,6 +3,7 @@ import re
 
 from .analysis_credentials import BLOCKED, active_findings, basis, record_block, todo
 from .analysis_result import invalidated, processing_state
+from .analysis_workspace import WORKSPACE_ENVIRONMENT_ERRORS
 from .commands import Category, CommandContext
 from .journal import write_inbox
 from .locks import OperationLock
@@ -34,7 +35,7 @@ def active_tasks(config, store, build, logs):
     accepted_events = [e['payload'] for e in store.events(build, kinds=['analysis_received'])
                        if not e['payload']['fixture']]
     accepted = {(e['task_id'], e['attempt']) for e in accepted_events}
-    pending, received, missing, expired, blocked, decisions = [], [], [], [], [], []
+    pending, received, missing, expired, blocked, decisions, workspace_blocked = [], [], [], [], [], [], []
     has_findings = bool(store.events(build, kinds=['analysis_input_blocked']))
     for log in logs['logs']:
         pkg = log['key']
@@ -55,12 +56,15 @@ def active_tasks(config, store, build, logs):
         if invalidated(store, row) or processing_state(config, store, row) != '有效':
             missing.append(log)
             continue
+        ident = {'task_id': row['task_id'], 'attempt': row['attempt'], 'directory': row['directory']}
         try:
             checked_task(config, row)
-        except FlowError:
-            missing.append(log)
-            continue
-        ident = {'task_id': row['task_id'], 'attempt': row['attempt'], 'directory': row['directory']}
+        except FlowError as error:
+            if error.reason not in WORKSPACE_ENVIRONMENT_ERRORS:
+                missing.append(log)
+                continue
+            ident['workspace_blocked'] = error.reason
+            workspace_blocked.append({**ident, 'package': pkg})
         (received if (row['task_id'], row['attempt']) in accepted else pending).append(ident)
     current = {(row['task_id'], row['attempt']) for row in received}
     linked = {(row['task_id'], row['attempt']) for row in (*pending, *received)}
@@ -74,8 +78,13 @@ def active_tasks(config, store, build, logs):
             row['task_id'], row['attempt']) in linked else None
         handoffs.append({'from': e['task_id'], 'package': target, 'target': task})
     state = '任务包已生成' if pending else '分析结果已接收' if received and not missing and not blocked else '等待任务包'
+    shared_workspaces = [
+        {'task_id': e['task_id'], 'attempt': e['attempt'], 'package': e['package'],
+         'summary': e['workspace_inventory']['summary'], 'review_flags': e.get('review_flags', [])}
+        for e in accepted_events if (e['task_id'], e['attempt']) in current and 'workspace_inventory' in e]
     return {'pending': pending, 'received': received, 'missing': missing, 'expired': expired,
-            'handoffs': handoffs, 'blocked': blocked, 'redactions': decisions, 'state': state}
+            'handoffs': handoffs, 'blocked': blocked, 'redactions': decisions, 'state': state,
+            'workspace_blocked': workspace_blocked, 'shared_workspaces': shared_workspaces}
 
 
 def next_candidate(config, store, build, state, view):

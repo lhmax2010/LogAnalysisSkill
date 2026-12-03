@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from .backends import timestamp
+from .errors import FlowError
 from .files import atomic_write, digest, json_bytes
 from .state import append_retry
 
@@ -16,20 +17,58 @@ def sorted_body(value):
     return value
 
 
+P4_LISTING_MESSAGE = '源文件列表达到配置的文件数上限，清单不完整，快照失败。该包等待可用快照后才能生成分析任务。'
+
+
+def later_binding_checks(config, store, binding_todos):
+    """Project resolutions for both current and pre-B3a2.8 observations."""
+    if not binding_todos:
+        return {}
+    first_by_build = {}
+    for event in binding_todos:
+        first_by_build.setdefault(event['payload']['build'], event['id'])
+    resolved = {}
+    for build, first in first_by_build.items():
+        for entry in store.events(build, after=first, kinds=['workflow_result']):
+            payload = entry['payload']
+            if payload.get('step') != 'observe' or payload.get('exit_code'):
+                continue
+            checked = payload
+            if 'binding_input_check' not in checked and payload.get('artifact'):
+                try:
+                    from .task_package import checked_file
+                    checked = json.loads(checked_file(config, payload['artifact']))
+                except (FlowError, OSError, ValueError, KeyError, TypeError):
+                    continue
+            if checked.get('binding_input_check') == '一致' and checked.get('request_id'):
+                resolved[build, checked['request_id']] = entry['id']
+    return resolved
+
+
 def write_inbox(store, config):
     closed = {e['payload'].get('todo_key') for e in store.events(kinds=['inbox_closed'])}
-    ordinary, analysis = [], {}
+    ordinary, analysis, pending = [], {}, {}
+    opened = store.events(kinds=['inbox_opened'])
+    binding_todos = [event for event in opened if event['payload']['todo']['reason'] == 'binding_inputs_mismatch']
+    bindings = later_binding_checks(config, store, binding_todos)
     decisions = {e['payload']['decision_digest'] for e in store.events(kinds=['analysis_input_redacted'])}
     latest = {(e['payload']['build'], e['payload']['package_sha256']): e['payload']['basis']
               for e in store.events(kinds=['analysis_input_blocked'])}
     prepared = {(e['payload']['build'], digest(json_bytes(e['payload']['package']))): e
                 for e in store.events(kinds=['analysis_prepared'])} if latest else {}
-    for event in store.events(kinds=['inbox_opened']):
+    for event in opened:
         payload = event['payload']
         todo = payload['todo']
         if todo['reason'] == 'analysis_tasks_ready':
             analysis[payload['build']] = payload
+        elif todo['reason'] == 'analysis_pending':
+            pending[payload['build']] = payload
         elif payload.get('todo_key') not in closed:
+            if todo['reason'] == 'binding_inputs_mismatch' and bindings.get(
+                    (payload['build'], todo.get('request_id')), 0) > event['id']:
+                continue
+            if todo['reason'] == 'p4_listing_limit' and not todo.get('message'):
+                todo = {**todo, 'message': P4_LISTING_MESSAGE}
             if todo['reason'] == 'analysis_input_credential_pattern' and 'decision_digest' in todo:
                 identity = (payload['build'], todo['package_sha256'])
                 if latest.get(identity) != todo['basis']:
@@ -43,7 +82,8 @@ def write_inbox(store, config):
                 if todo['decision_digest'] in decisions:
                     todo = {**todo, 'reason': 'analysis_input_redacted'}
             ordinary.append(todo)
-    ordinary.extend(p['todo'] for p in analysis.values() if p['todo']['count'] and p.get('todo_key') not in closed)
+    ordinary.extend(p['todo'] for p in [*analysis.values(), *pending.values()]
+                    if p['todo']['count'] and p.get('todo_key') not in closed)
     lines = ['# 待办', ''] + ['- ' + json.dumps(todo, ensure_ascii=False) for todo in ordinary]
     return atomic_write(config.data_root, 'inbox.md', ('\n'.join(lines) + '\n').encode())
 
@@ -72,8 +112,10 @@ def fingerprint(observation):
 
 def monitoring_fields(data):
     execution = data.get('execution_evidence', {})
+    binding_fields = {field: data[field] for field in ('binding_input_check', 'request_id') if field in data}
     return {'content_fingerprint': fingerprint(data), 'observed_at': data.get('observed_at'),
-            'detail_failed': bool(execution.get('detail_attempted') and execution.get('state') == '未知')}
+            'detail_failed': bool(execution.get('detail_attempted') and execution.get('state') == '未知'),
+            **binding_fields}
 
 
 def failure_run(events, field):

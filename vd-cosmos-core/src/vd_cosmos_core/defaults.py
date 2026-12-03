@@ -77,6 +77,16 @@ def configure(raw):
     analyzer.setdefault('line_mapped_exts', ['.y', '.yy', '.ypp', '.l', '.ll', '.lex', '.re', '.rl', '.gperf'])
     if not isinstance(analyzer['line_mapped_exts'], list) or not all(isinstance(x, str) and x.startswith('.') for x in analyzer['line_mapped_exts']):
         raise ValueError('invalid line mapped extensions')
+    if analyzer.setdefault('workspace_mode', 'isolated') not in ('isolated', 'shared'):
+        raise ValueError('invalid analysis workspace mode')
+    shared = analyzer.setdefault('shared_workspace', {})
+    if not isinstance(shared, dict) or shared.keys() - {'sensitive_skill_patterns'}:
+        raise ValueError('invalid shared workspace config')
+    patterns = shared.setdefault('sensitive_skill_patterns', [])
+    if not isinstance(patterns, list) or any(not isinstance(pattern, str) or not pattern for pattern in patterns):
+        raise ValueError('invalid sensitive skill patterns')
+    for pattern in patterns:
+        re.compile(pattern)
     cline = analyzer.setdefault('cline_extension', {})
     if type(cline) is not dict or set(cline) - {'normal_skills', 'global_skills', 'canary', 'config_files'}:
         raise ValueError('invalid clinesr configuration inventory')
