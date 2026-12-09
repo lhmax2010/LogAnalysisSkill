@@ -6,6 +6,7 @@ import unicodedata
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 PREFIX = r'^\[\s*\d+s\] '
 HEAD = re.compile(r'(?P<path>[^\s:]+):(?P<line>\d+):(?:(?P<column>\d+):)?\s*(?P<level>fatal error|error|warning|note):')
+CONTEXT_NOTE = re.compile(r"^note:\s+(?:expanded from macro ['‘]|in instantiation of\b)")
 MAPPED = ['.y', '.yy', '.ypp', '.l', '.ll', '.lex', '.re', '.rl', '.gperf']
 
 
@@ -30,7 +31,7 @@ def pair(source, caret, number=None):
     return None
 
 
-def diagnostics(log, options=None):
+def diagnostics(log, options=None, *, include_context=False):
     options = options or {}
     lines = normalized_lines(log, options.get('log_line_prefix_regex', PREFIX))
     matches = [(i, HEAD.match(line)) for i, line in enumerate(lines)]
@@ -52,6 +53,7 @@ def diagnostics(log, options=None):
         if not match:
             continue
         triple = triples.get(i)
+        context_note = match['level'] == 'note' and bool(CONTEXT_NOTE.match(text[match.start('level'):]))
         d = {'path': match['path'], 'line': int(match['line']),
              'column': int(match['column']) if match['column'] else None,
              'level': match['level'], 'source_line': None, 'log_line': i+1,
@@ -77,6 +79,8 @@ def diagnostics(log, options=None):
             d['unchecked_reason'] = '交错 / note / 缺少紧邻三行'
             isolated = True
         previous.append(d['path'])
+        if include_context and context_note:
+            d['expansion_context'] = True
         found.append(d)
     groups = {}
     for d in found:
@@ -86,8 +90,9 @@ def diagnostics(log, options=None):
         if len({d['source_line'] for d in group}) > 1:
             for d in group:
                 d['unchecked_reason'] = '交错（同位置不同源码）'
-    # Warnings and notes contribute ownership candidates but aren't check targets.
-    return [d for d in found if d['level'] in {'error', 'fatal error'}]
+    errors = [d for d in found if d['level'] in {'error', 'fatal error'}]
+    # Context notes must not displace the primary error or consume its file budget.
+    return errors + [d for d in found if errors and d.get('expansion_context')]
 
 
 def display(raw, tabstop=8):

@@ -9,7 +9,7 @@ from vd_cosmos_core.errors import FlowError
 from vd_cosmos_core.files import atomic_write, json_bytes
 from vd_cosmos_core.state import EventStore
 from vd_cosmos_core.versions import build_key
-from vd_cosmos_workflow.api import tick
+from vd_cosmos_workflow.api import status, tick
 
 import test_batch3a1
 from test_batch3a2_package import BUILD, PackageFixture
@@ -86,6 +86,10 @@ class TickTests(unittest.TestCase):
                 store.append(command_context('analyze.snapshot'), 'snapshot_completed',
                              {'build': key, 'package': item['key'], 'artifact': artifact}, store.head())
             number = len(state['logs']['logs'])
+        with patch('vd_cosmos_workflow.api.prepare_available', side_effect=FlowError(5, 'fixture_analysis_failed')):
+            failed = tick(self.config, self.reader)
+        self.assertEqual((failed['action'], failed['exit_code'], failed['phase']), ('analyze', 5, '结果已拉取'))
+        self.assertEqual(status(self.config, self.reader())['phase'], '结果已拉取')
         for _ in range(number):
             out = tick(self.config, self.reader)
             self.assertEqual(out['action'], 'analyze')
@@ -98,6 +102,10 @@ class TickTests(unittest.TestCase):
             result['provenance']['analyst_type'] = 'manual'
             (self.config.output(task['directory']) / 'outputs/result.json').write_bytes(json_bytes(result))
             accept_result(self.config, key, task['task_id'], task['attempt'])
+        with patch('vd_cosmos_workflow.api.evaluation', return_value='fixture-new-deploy'):
+            view = status(self.config, self.reader())
+        self.assertEqual(view['phase'], '结果已拉取')
+        self.assertEqual(view['analysis_tasks']['received'], number)
         out = tick(self.config, self.reader)
         self.assertEqual(out['analysis_phase'], '分析结果已接收')
         self.assertEqual(out['analysis_tasks']['pending'], 0)

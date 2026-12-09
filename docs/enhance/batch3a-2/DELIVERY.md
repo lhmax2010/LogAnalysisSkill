@@ -129,3 +129,19 @@
 | 溯源与离线验证 | 比较表展示结果声明的分析者版本及模型，包含 `unknown`。`validate-result` 使用与接收共享的输入及结果校验，再检查拟议编辑；不会登记接收结果或生成候选补丁。 |
 
 回归测试位于 `vd-cosmos-core/tests/test_batch3a28.py`。覆盖共享模式清单及敏感标记、外围失败恢复、已登记输入与 skill 完整性、pending 投影、告警名与 spec 编辑、旧待办投影。分析 skill 文件字节保留，以便现存 attempt 使用原摘要。构建机命令见手册第 3、4 节。构建机原轮次和团队 hooks 的实测由 FatTank 执行。
+
+
+## B3a2.9 首批分析接收反馈
+
+| 项 | 处置与回归 |
+| --- | --- |
+| 1 校验错误 | `validate-result` 和 `accept` 给出字段路径和规则。四项备选先报 `/proposals/alternatives` 与 `too_many:3`，三项内的重复类型给出具体索引和 `duplicate_type`。错误不带字段内容，具体告警名错误最多回显 80 字符。参见 `test_schema_error_paths_limits_and_duplicate_type` 和 `test_cli_validates_scratch_copy_with_useful_details_without_journaling`。 |
+| 2 结果模板 | RESULT-SCHEMA.md 写明至多三个备选、全局整改的登记位置和文本约束。现有轮次继续使用首个登记任务的模板摘要及副本。新的模板只用于此前没有已准备任务的轮次。参见 `test_schema_template_is_pinned_by_task_copy`。 |
+| 3 溯源 | 拒绝模板占位符，允许 `unknown`。已接收的历史结果保持原样。参见 `test_provenance_placeholders_refused_and_unknown_valid`。 |
+| 4 上下文源文件 | 新快照优先登记主错误，再登记同包可直接定位的宏展开和实例化说明位置。仍用原有数量、大小和版本约束。只有上下文源行核对一致且来源可编辑时才允许修改。参见 `test_local_macro_and_instantiation_notes_are_registered_with_line_checks`。 |
+| 5 顶层阶段 | 分析 tick 的单包失败保留已拉取阶段。status 对当前有效的任务保留已拉取阶段，即使发布后解析指纹与原观察不同。tick 仍安排重新观察，并继续使用报告与最终日志的完整性条件。参见 `test_tick_projects_tasks_and_accepted_results_and_updates_inbox`。 |
+| 6 补丁路径 | 按快照登记的包根交给原格式化工具，输出包根相对路径及 `patch-paths.json` 映射。旧快照没有包根字段时用报告登记的包根。若旧跨分支快照的文件不在该根下，拒绝生成补丁，待重新取得带包根的快照。参见 `test_repair_formats_checked_candidate_without_modifying_snapshot` 的 `git apply --check` 与 `test_patch_mapping_uses_recorded_cross_branch_root_and_refuses_foreign_depot`。 |
+| 7 比较表 | 表头与数据列按同一显式列序输出，短类别使用“未分类”，完整根因写在表后。转义表格语法和 HTML。参见 `test_comparison_keeps_column_alignment_and_full_escaped_root_cause`。 |
+| 8 告警名补充 | 忽略不指定具体告警的开关、空前缀和已知告警组名。具体告警仍须与诊断证据匹配。现有 spec 修改规则继续独立生效。参见 `test_generic_warning_prose_and_named_flags`。 |
+
+本批保留封存的 SKILL.md 原字节与既有任务输入。旧快照及任务不会因为部署自动补入上下文文件。比较表在下一次接收正式结果时重建。可在临时目录复制结果并用 `validate-result --result-file` 查看校验详情，步骤见 FatTank 手册。

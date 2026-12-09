@@ -177,7 +177,7 @@ def tick(config, reader_factory, *, expected_event=None, after_intent=None, afte
                 data.setdefault('todos', []).append({'reason': 'report_basis_changed', 'basis_version': fingerprint(data),
                     'message': '此前待办所依据的报告已变化，已重新判定'})
         code = data.get('exit_code', 0)
-        phase = ('结果已拉取' if step in {'notify', 'analyze'} and not code else
+        phase = ('结果已拉取' if step == 'analyze' or (step == 'notify' and not code) else
                  '停止推进' if step == 'observe' and stopped(data) else
                  '报告已完整' if step in {'logs', 'notify'} or ready(data) else '构建中')
         if step == 'observe' and ready(data) and logs_valid(config, state['logs'], data) and state['completed_evaluation'] == evaluation(reader, data):
@@ -312,11 +312,13 @@ def status(config, reader=None):
         key = build_key(reader)
         state = projection(config, store, key)
         observation = state['observation'] or {}
-        if state['phase'] == '结果已拉取' and state['completed_evaluation'] != evaluation(reader, observation):
-            state['phase'] = '构建中'
-        # Report existing tasks backed by the verified registered inputs
-        # while the evaluation still awaits a fresh observation after deploy.
         analysis = state.get('analysis')
+        # Projection has already verified the report, logs and registered task inputs.
+        # Code changes can require a new observation for tick without undoing that result.
+        current_tasks = analysis and (analysis['pending'] or analysis['received'])
+        if (state['phase'] == '结果已拉取' and not current_tasks
+                and state['completed_evaluation'] != evaluation(reader, observation)):
+            state['phase'] = '构建中'
         todos = state['todos']
         if state['phase'] == '停止推进':
             closed = {event['payload'].get('todo_key') for event in store.events(key, kinds=['inbox_closed'])}

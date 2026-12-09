@@ -30,6 +30,7 @@ def main(argv=None):
             parser.add_argument('--build-id', '--build')
             parser.add_argument('--hub-id')
             parser.add_argument('--task')
+            parser.add_argument('--result-file')
             parser.add_argument('--attempt', type=int)
             parser.add_argument('--round')
             parser.add_argument('--snapshot')
@@ -44,6 +45,8 @@ def main(argv=None):
             parser.add_argument('--expected-event', type=int)
             parser.add_argument('--tickets-override')
             args = parser.parse_args(argv)
+            if args.result_file is not None and args.command != 'validate-result':
+                raise FlowError(2, 'analysis_result_file_validate_only')
             config = load_config(args.config)
             if args.command == 'redact-credential-hits':
                 if not args.round or not args.package or not args.arch:
@@ -61,8 +64,10 @@ def main(argv=None):
             elif args.command in {'accept', 'validate-result'}:
                 if not args.round or not args.task or args.attempt is None:
                     raise FlowError(2, 'analysis_result_identity_required')
-                receiver = accept_result if args.command == 'accept' else validate_result
-                result = receiver(config, args.round, args.task, args.attempt)
+                if args.command == 'accept':
+                    result = accept_result(config, args.round, args.task, args.attempt)
+                else:
+                    result = validate_result(config, args.round, args.task, args.attempt, result_file=args.result_file)
             elif not args.build_id or not args.log:
                 raise FlowError(2, 'analysis_build_and_log_required')
             elif args.command == 'prepare':

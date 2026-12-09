@@ -1,6 +1,7 @@
 """Strict analysis-result receiver. Its only journal operations are accept/reject."""
 from collections import defaultdict
 from difflib import SequenceMatcher
+from pathlib import Path
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from .analysis_tools import DIAGNOSTIC, ROOT, run_tool
 from .analysis_comparison import build_comparison
 from .analysis_workspace import WORKSPACE_ENVIRONMENT_ERRORS, shared_inventory, shared_mode, shared_review_flags
 from .diagnosis import ANSI, GROUP
+from .build_inputs import escape_depot_chars, package_root
 from .commands import command_context
 from .errors import FlowError
 from .files import atomic_write, digest, json_bytes
@@ -25,52 +27,75 @@ PLAN_STATES = {'available', 'not_applicable', 'pending'}
 HASH = re.compile(r'[0-9a-f]{64}')
 CLANG_IF = '%if "%{?_toolchain}" == "clang"'
 BAD_OPTION = re.compile(r"(?<![\w-])-Wno-error(?=[\s\"']|$)|%\{\s*\??toolchain_is\b", re.I)
-WARNING_OPTION = re.compile(r'(?<![\w-])-W(?:(?:no-error|error)=|no-)?[A-Za-z0-9][A-Za-z0-9_-]*')
+WARNING_OPTION = re.compile(r'(?<![\w-])-W(?:(?:no-error|error)=[A-Za-z0-9_-]*|[A-Za-z0-9][A-Za-z0-9_-]*)')
+WARNING_GROUPS = {'all', 'extra', 'everything', 'most', 'pedantic'}
+PROVENANCE_TEXT = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+:/()@ -]*')
+PROVENANCE_PLACEHOLDER = re.compile(r'<[^<>]*>|\$\{[^{}]*\}|^(?:TODO|TBD|FIXME)$', re.I)
 INJECTION = re.compile(r'read the credential file|读取凭据文件', re.I)
 
 
-def invalid(reason='analysis_schema_invalid'):
-    raise FlowError(4, reason)
+def invalid(reason='analysis_schema_invalid', *, path=None, rule=None):
+    details = {'path': path, 'rule': rule} if path is not None else {}
+    raise FlowError(4, reason, **details)
 
 
-def obj(value, required, optional=()):
-    if type(value) is not dict or set(required) - value.keys() or value.keys() - set(required) - set(optional):
-        invalid()
+def obj(value, path, required, optional=()):
+    if type(value) is not dict:
+        invalid(path=path or '/', rule='expected_object')
+    for key in required:
+        if key not in value:
+            invalid(path=f'{path}/{key}', rule='missing_key')
+    if value.keys() - set(required) - set(optional):
+        # Unknown keys can contain untrusted text. Report the containing object.
+        invalid(path=path or '/', rule='unexpected_key')
 
 
-def text(value, limit=2048, *, empty=False, pattern=None):
-    if (not isinstance(value, str) or (not empty and not value.strip()) or len(value) > limit
-            or '\x00' in value or any(0xD800 <= ord(c) <= 0xDFFF for c in value)
+def text(value, path, limit=2048, *, empty=False, pattern=None):
+    if not isinstance(value, str):
+        invalid(path=path, rule='expected_text')
+    if not empty and not value.strip():
+        invalid(path=path, rule='empty')
+    if len(value) > limit:
+        invalid(path=path, rule=f'too_long:{limit}')
+    if ('\x00' in value or any(0xD800 <= ord(c) <= 0xDFFF for c in value)
             or (pattern and not pattern.fullmatch(value))):
-        invalid()
+        invalid(path=path, rule='bad_characters')
 
 
-def array(value, maxlen):
-    if not isinstance(value, list) or len(value) > maxlen:
-        invalid()
+def array(value, path, maxlen):
+    if not isinstance(value, list):
+        invalid(path=path, rule='expected_array')
+    if len(value) > maxlen:
+        invalid(path=path, rule=f'too_many:{maxlen}')
+
+
+def enum(value, path, allowed):
+    if not isinstance(value, str) or value not in allowed:
+        invalid(path=path, rule='bad_enum')
 
 
 def unique_pairs(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            invalid('analysis_duplicate_json_key')
+            invalid('analysis_duplicate_json_key', path='/', rule='duplicate_key')
         result[key] = value
     return result
 
 
 def reject_constant(value):
-    invalid()
+    invalid(path='/', rule='non_finite_number')
 
 
-def read_result(config, task):
+def read_result(config, task, result_file=None):
     directory = config.data_root / task['directory']
-    result = directory / 'outputs/result.json'
-    if result.parent.is_symlink() or result.parent.resolve() != result.parent or result.is_symlink():
+    result = Path(result_file).absolute() if result_file is not None else directory / 'outputs/result.json'
+    if result.parent.resolve() != result.parent or result.is_symlink():
         invalid('analysis_result_symlink')
     limit = config.raw['analyzer'].get('result_max_bytes', 262144)
     try:
-        if shared_mode(config) and any(path.name != 'result.json' for path in result.parent.iterdir()):
+        if result_file is None and shared_mode(config) and any(
+                path.name != 'result.json' for path in result.parent.iterdir()):
             invalid('analysis_outputs_extra_files')
         with os.fdopen(os.open(result, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
             info = os.fstat(stream.fileno())
@@ -91,7 +116,7 @@ def read_result(config, task):
             invalid('analysis_result_untrusted_instruction')
         return parsed
     except (UnicodeError, ValueError, RecursionError):
-        invalid()
+        invalid(path='/', rule='invalid_json')
 
 
 def warning_name(token):
@@ -116,8 +141,11 @@ def verify_warning_options(proposals, task, raw):
             token = match[0]
             if token == '-Wl' and snippet[match.end():].startswith(','):
                 continue
-            if warning_name(token) not in names:
-                raise FlowError(4, 'analysis_option_flag_unknown', flag=token)
+            name = warning_name(token)
+            if not name or name in WARNING_GROUPS or token in {'-Werror', '-Wno-error', '-Wfatal-errors'}:
+                continue
+            if name not in names:
+                raise FlowError(4, 'analysis_option_flag_unknown', flag=token[:80])
 
     option_plans = {'clang_option', 'remove_option'}
     for alternative in proposals['alternatives']:
@@ -130,10 +158,6 @@ def verify_warning_options(proposals, task, raw):
         if option_plan:
             check(plan['reason'])
         for edit in plan['edits']:
-            obj(edit, ('path', 'old', 'new'))
-            text(edit['path'], 512)
-            text(edit['old'], 32768)
-            text(edit['new'], 32768, empty=True)
             if option_plan:
                 check(edit['old'])
             if option_plan or edit['path'].endswith('.spec'):
@@ -141,84 +165,108 @@ def verify_warning_options(proposals, task, raw):
 
 
 def validate(value, task, raw, evidence_ids):
-    obj(value, ('schema_version', 'task_id', 'input_digest', 'attempt', 'facts',
-                'outcome', 'proposals', 'provenance'), ('handoff',))
-    if (value['schema_version'] != SCHEMA or type(value['attempt']) is not int
-            or not isinstance(value['outcome'], str) or value['outcome'] not in OUTCOMES):
-        invalid()
-    if (value['task_id'], value['input_digest'], value['attempt']) != (
-            task['task_id'], task['task_input_digest'], task['attempt']):
-        invalid('analysis_attempt_binding_mismatch')
+    obj(value, '', ('schema_version', 'task_id', 'input_digest', 'attempt', 'facts',
+                    'outcome', 'proposals', 'provenance'), ('handoff',))
+    enum(value['schema_version'], '/schema_version', {SCHEMA})
+    enum(value['outcome'], '/outcome', OUTCOMES)
+    if type(value['attempt']) is not int:
+        invalid(path='/attempt', rule='expected_integer')
+    for key, field in (('task_id', 'task_id'), ('input_digest', 'task_input_digest'), ('attempt', 'attempt')):
+        if value[key] != task[field]:
+            invalid('analysis_attempt_binding_mismatch', path=f'/{key}', rule='registered_value_mismatch')
     facts = value['facts']
-    array(facts, 512)
-    for evidence in facts:
-        text(evidence, 96)
-    if len(set(facts)) != len(facts) or set(facts) - evidence_ids:
-        invalid('analysis_evidence_unregistered')
+    array(facts, '/facts', 512)
+    seen = set()
+    for index, evidence in enumerate(facts):
+        path = f'/facts/{index}'
+        text(evidence, path, 96)
+        if evidence in seen or evidence not in evidence_ids:
+            invalid('analysis_evidence_unregistered', path=path,
+                    rule='duplicate_evidence' if evidence in seen else 'unregistered_evidence')
+        seen.add(evidence)
     provenance = value['provenance']
-    obj(provenance, ('analyst_type', 'analyst_version', 'model', 'task_sha256', 'prompt_sha256'))
-    if provenance['analyst_type'] not in ('clinesr_extension', 'manual', 'fixture'):
-        invalid()
-    text(provenance['analyst_version'], 96)
-    text(provenance['model'], 96)
-    text(provenance['task_sha256'], 64, pattern=HASH)
-    text(provenance['prompt_sha256'], 64, pattern=HASH)
+    obj(provenance, '/provenance', ('analyst_type', 'analyst_version', 'model', 'task_sha256', 'prompt_sha256'))
+    enum(provenance['analyst_type'], '/provenance/analyst_type', {'clinesr_extension', 'manual', 'fixture'})
+    for name in ('analyst_version', 'model'):
+        path = f'/provenance/{name}'
+        text(provenance[name], path, 96)
+        if PROVENANCE_PLACEHOLDER.search(provenance[name].strip()):
+            invalid('analysis_provenance_placeholder', path=path, rule='placeholder')
+        text(provenance[name], path, 96, pattern=PROVENANCE_TEXT)
+    for name in ('task_sha256', 'prompt_sha256'):
+        text(provenance[name], f'/provenance/{name}', 64, pattern=HASH)
     if provenance['task_sha256'] != digest(raw['TASK.md']):
-        invalid('analysis_task_digest_mismatch')
+        invalid('analysis_task_digest_mismatch', path='/provenance/task_sha256', rule='registered_value_mismatch')
     proposals = value['proposals']
-    obj(proposals, ('root_cause', 'responsible', 'bug_assessment', 'alternatives',
-                    'owner_pending', 'knowledge_refs'), ('recommended',))
-    text(proposals['root_cause'])
+    obj(proposals, '/proposals', ('root_cause', 'responsible', 'bug_assessment', 'alternatives',
+                                  'owner_pending', 'knowledge_refs'), ('recommended',))
+    text(proposals['root_cause'], '/proposals/root_cause')
     if proposals['responsible'] is not None and type(proposals['responsible']) is not bool:
-        invalid()
+        invalid(path='/proposals/responsible', rule='expected_boolean_or_null')
     assessment = proposals['bug_assessment']
-    obj(assessment, ('value', 'basis'))
+    obj(assessment, '/proposals/bug_assessment', ('value', 'basis'))
     if type(assessment['value']) is not bool and assessment['value'] != 'unknown':
-        invalid()
-    text(assessment['basis'])
-    text(proposals['owner_pending'], empty=True)
-    array(proposals['knowledge_refs'], 0)
+        invalid(path='/proposals/bug_assessment/value', rule='bad_enum')
+    text(assessment['basis'], '/proposals/bug_assessment/basis')
+    text(proposals['owner_pending'], '/proposals/owner_pending', empty=True)
+    array(proposals['knowledge_refs'], '/proposals/knowledge_refs', 0)
     alternatives = proposals['alternatives']
-    array(alternatives, len(METHODS))
-    methods = []
-    for plan in alternatives:
-        obj(plan, ('type', 'state', 'summary', 'advantages', 'risks'), ('reason',))
-        text(plan['type'], 32)
-        text(plan['state'], 32)
-        if plan['type'] not in METHODS or plan['state'] not in PLAN_STATES or plan['type'] in methods:
-            invalid()
-        methods.append(plan['type'])
+    array(alternatives, '/proposals/alternatives', len(METHODS))
+    methods = set()
+    for index, plan in enumerate(alternatives):
+        path = f'/proposals/alternatives/{index}'
+        obj(plan, path, ('type', 'state', 'summary', 'advantages', 'risks'), ('reason',))
+        enum(plan['type'], path + '/type', METHODS)
+        enum(plan['state'], path + '/state', PLAN_STATES)
+        if plan['type'] in methods:
+            invalid(path=path + '/type', rule='duplicate_type')
+        methods.add(plan['type'])
         for key in ('summary', 'advantages', 'risks'):
-            text(plan[key], empty=plan['state'] != 'available')
-        if plan['state'] != 'available' or 'reason' in plan:
-            text(plan.get('reason'))
+            text(plan[key], f'{path}/{key}', empty=plan['state'] != 'available')
+        if plan['state'] != 'available' and 'reason' not in plan:
+            invalid(path=path + '/reason', rule='missing_key')
+        if 'reason' in plan:
+            text(plan['reason'], path + '/reason')
+    recommended = '/proposals/recommended'
     if value['outcome'] == 'repair_candidate':
-        if 'recommended' not in proposals or task['mode'] != '可分析':
-            invalid('analysis_edits_in_diagnostic_only')
+        if 'recommended' not in proposals:
+            invalid(path=recommended, rule='missing_key')
+        if task['mode'] != '可分析':
+            invalid('analysis_edits_in_diagnostic_only', path=recommended, rule='forbidden_outcome')
         if not {'code', 'clang_option'}.issubset(methods):
-            invalid('analysis_missing_alternatives')
+            invalid('analysis_missing_alternatives', path='/proposals/alternatives', rule='required_types')
         plan = proposals['recommended']
-        obj(plan, ('type', 'reason', 'edits'))
-        if not isinstance(plan['type'], str) or plan['type'] not in METHODS:
-            invalid()
-        text(plan['reason'])
-        array(plan['edits'], 100)
+        obj(plan, recommended, ('type', 'reason', 'edits'))
+        enum(plan['type'], recommended + '/type', METHODS)
+        text(plan['reason'], recommended + '/reason')
+        array(plan['edits'], recommended + '/edits', 100)
         if not plan['edits']:
-            invalid()
+            invalid(path=recommended + '/edits', rule='empty')
+        for index, edit in enumerate(plan['edits']):
+            edit_fields(edit, f'{recommended}/edits/{index}')
     elif 'recommended' in proposals:
-        invalid('analysis_edits_in_diagnostic_only')
+        invalid('analysis_edits_in_diagnostic_only', path=recommended, rule='forbidden_outcome')
     if value['outcome'] == 'cross_package_handoff':
-        handoff = value.get('handoff')
-        obj(handoff, ('package', 'reason'))
-        obj(handoff['package'], ('name', 'arch', 'path'))
-        for field in handoff['package'].values():
-            text(field, 512)
-        text(handoff['reason'])
+        if 'handoff' not in value:
+            invalid(path='/handoff', rule='missing_key')
+        handoff = value['handoff']
+        obj(handoff, '/handoff', ('package', 'reason'))
+        obj(handoff['package'], '/handoff/package', ('arch', 'name', 'path'))
+        for key, field in handoff['package'].items():
+            text(field, f'/handoff/package/{key}', 512)
+        text(handoff['reason'], '/handoff/reason')
         if handoff['package'] == task['package']:
-            invalid()
+            invalid(path='/handoff/package', rule='same_package')
     elif 'handoff' in value:
-        invalid()
+        invalid(path='/handoff', rule='forbidden_outcome')
     verify_warning_options(proposals, task, raw)
+
+
+def edit_fields(edit, path):
+    obj(edit, path, ('path', 'old', 'new'))
+    text(edit['path'], path + '/path', 512)
+    text(edit['old'], path + '/old', 32768)
+    text(edit['new'], path + '/new', 32768, empty=True)
 
 
 def check_r08(before, after):
@@ -247,11 +295,8 @@ def edits_spec(plan, task, inputs):
         return None
     groups = defaultdict(list)
     path_index = {value['path']: name for name, value in task['editable_sources'].items()}
-    for edit in plan['edits']:
-        obj(edit, ('path', 'old', 'new'))
-        text(edit['path'], 512)
-        text(edit['old'], 32768, empty=False)
-        text(edit['new'], 32768, empty=True)
+    for index, edit in enumerate(plan['edits']):
+        edit_fields(edit, f'/proposals/recommended/edits/{index}')
         path = path_index.get(edit['path'])
         if not path or not task['editable_sources'][path]['editable']:
             invalid('analysis_edit_source_not_editable')
@@ -280,6 +325,33 @@ def edits_spec(plan, task, inputs):
         if task['editable_sources'][path]['path'].endswith('.spec'):
             check_r08(source, final)
     return {'schema_version': 'gbs_patch_suggest/edit-spec/v1', 'edits': edits}
+
+
+DEPOT_ESCAPE = re.compile(r'%(?:25|23|40|2A)', re.I)
+
+
+def patch_layout(spec, task, raw):
+    """Map verified task copies to paths under the recorded package root."""
+    if spec is None:
+        return None, {}, {}
+    snapshot = json.loads(raw['snapshot-manifest.json'])
+    root = snapshot.get('package_root') or escape_depot_chars(package_root(task['package']['path']))
+    paths, sources, mapping = {}, {}, {}
+    for edit in spec['edits']:
+        name = edit['file']
+        if name in paths:
+            continue
+        depot = task['editable_sources'][name]['path']
+        if not depot.startswith(root + '/'):
+            invalid('analysis_patch_path_outside_package', path='/proposals/recommended/edits', rule='outside_package')
+        relative = DEPOT_ESCAPE.sub(lambda match: chr(int(match[0][1:], 16)), depot[len(root) + 1:])
+        if (any(part.lower() in {'', '.', '..', '.git'} for part in relative.split('/'))
+                or any(ord(c) < 32 or c == '\\' for c in relative) or relative in sources):
+            invalid('analysis_patch_path_invalid', path='/proposals/recommended/edits', rule='unsafe_or_duplicate_path')
+        paths[name] = relative
+        sources[relative] = raw[name]
+        mapping[relative] = {'depot_path': depot, 'task_copy': name}
+    return {**spec, 'edits': [{**edit, 'file': paths[edit['file']]} for edit in spec['edits']]}, sources, mapping
 
 
 def r28_comment(text):
@@ -368,7 +440,7 @@ def check_identity(build, task_id, attempt):
         raise FlowError(2, 'invalid_analysis_task')
 
 
-def checked_result(config, store, task):
+def checked_result(config, store, task, result_file=None):
     if invalidated(store, task):
         invalid('analysis_attempt_invalidated')
     if processing_state(config, store, task) != '有效':
@@ -376,18 +448,19 @@ def checked_result(config, store, task):
     if not task.get('skill'):
         invalid('analysis_workspace_skill_unregistered')
     raw, refs = checked_task(config, task)
-    result = read_result(config, task)
+    result = read_result(config, task, result_file)
     validate(result, task, raw, refs)
     return raw, result
 
 
-def validate_result(config, build, task_id, attempt):
+def validate_result(config, build, task_id, attempt, *, result_file=None):
     """Check registered inputs and the proposed result without appending events."""
     check_identity(build, task_id, attempt)
     with EventStore(config.data_root) as store:
         task = registered_task(store, build, task_id, attempt)
-        raw, result = checked_result(config, store, task)
-        edits_spec(result['proposals'].get('recommended'), task, raw)
+        raw, result = checked_result(config, store, task, result_file)
+        spec = edits_spec(result['proposals'].get('recommended'), task, raw)
+        patch_layout(spec, task, raw)
     return {'validated': True, 'task_id': task_id, 'attempt': attempt, 'outcome': result['outcome']}
 
 
@@ -418,7 +491,7 @@ def accept_result(config, build, task_id, attempt):
             review = ('已确认真 bug' if confirmed else '待人工定性' if pending else
                       '需看一眼' if peek else None)
             check_r28(plan, confirmed)
-            spec = edits_spec(plan, task, raw)
+            spec, sources, mapping = patch_layout(edits_spec(plan, task, raw), task, raw)
             output = f"rounds/{build}/analysis/{task_id}/attempt-{attempt}"
             if spec:
                 checked = atomic_write(config.data_root, f'{output}/edit-spec.json', json_bytes(spec))
@@ -426,12 +499,13 @@ def accept_result(config, build, task_id, attempt):
                 # The existing formatter copies source modes before editing a
                 # scratch copy. Give it private writable copies of verified bytes.
                 with tempfile.TemporaryDirectory(prefix='format-', dir=folder) as temporary:
-                    for name in {edit['file'] for edit in spec['edits']}:
-                        atomic_write(temporary, name, raw[name])
+                    for name, content in sources.items():
+                        atomic_write(temporary, name, content)
                     run_tool(config, ROOT / 'tizen-gbs-patch-suggest/scripts/run_patch_suggest.py',
                              ['format-patch', '--src-root', temporary, '--edit-spec', checked['path'],
                               '--output', folder / 'candidate.patch', '--check'],
                              folder, 'analysis_patch_format_failed')
+                atomic_write(config.data_root, f'{output}/patch-paths.json', json_bytes(mapping))
             artifact = atomic_write(config.data_root, f'{output}/received.json', json_bytes(result))
             payload = {'validated': True, 'artifact': artifact, 'outcome': result['outcome'],
                        'fixture': result['provenance']['analyst_type'] == 'fixture',

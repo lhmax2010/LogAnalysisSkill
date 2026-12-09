@@ -15,7 +15,7 @@ import time
 import uuid
 from .errors import FlowError
 from .files import digest, json_bytes
-from .build_inputs import validate_root
+from .build_inputs import escape_depot_chars, validate_root
 from .export import check_content
 from .journal import P4_LISTING_MESSAGE
 
@@ -73,7 +73,7 @@ class P4Plan:
 def depot_path(path):
     if not isinstance(path, str) or not path.startswith('//') or '...' in path or any(c in path for c in '\0\r\n') or any(p in {'.', '..'} for p in path[2:].split('/')):
         raise FlowError(4, 'unsafe_depot_path')
-    return ''.join({'@': '%40', '#': '%23', '%': '%25', '*': '%2A'}.get(c, c) for c in path)
+    return escape_depot_chars(path)
 
 
 def decode(record):

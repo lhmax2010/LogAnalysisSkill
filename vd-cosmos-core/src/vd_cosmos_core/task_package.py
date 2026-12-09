@@ -212,6 +212,25 @@ def redacted_json_document(raw, metadata):
     return prefix + b',\n'.join(lines) + b']}' + (b'\n' if raw.endswith(b'\n') else b'')
 
 
+def round_result_schema(config, store, build):
+    filename = 'result-schema.md'
+    published = SKILL_FILE.with_name('RESULT-SCHEMA.md').read_bytes()
+    registered = [event['payload']['inputs'][filename]
+                  for event in store.events(build, kinds=['analysis_prepared'])
+                  if filename in event['payload']['inputs']]
+    if not registered or registered[0]['sha256'] == digest(published):
+        return published
+    # The first prepared task pins the template for the round. Use any intact
+    # registered copy with that digest if the original copy is unavailable.
+    for record in registered:
+        if record['sha256'] == registered[0]['sha256']:
+            try:
+                return checked_file(config, record)
+            except FlowError:
+                continue
+    raise FlowError(4, 'analysis_round_schema_unavailable')
+
+
 def build_task(config, store, build, build_id, item, category, snapshot_record, snapshot,
                *, clang_release=None, make_adapter=analyze_log, force_new=False):
     package = item['key']
@@ -220,7 +239,7 @@ def build_task(config, store, build, build_id, item, category, snapshot_record, 
     registered = {'build.log': checked_file(config, item),
                   'snapshot-manifest.json': checked_file(config, snapshot_record)}
     templates = {'team-rules.md': rule_bytes(), 'analysis-skill.md': SKILL_FILE.read_bytes(),
-                 'result-schema.md': SKILL_FILE.with_name('RESULT-SCHEMA.md').read_bytes()}
+                 'result-schema.md': round_result_schema(config, store, build)}
     files = {}
     for index, entry in enumerate(snapshot.get('files', []), 1):
         if entry.get('content'):

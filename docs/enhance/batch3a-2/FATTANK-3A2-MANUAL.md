@@ -164,3 +164,36 @@ nice -n 19 python3 "$repo/vd-fix-analyze/scripts/run.py" import-diagnosis-famili
 ```
 
 核对生成的两档条目和本轮版本。导入版本不符时会拒绝，按待办继续保守升档。人工在同版本的 VD Clang 源码包中提取诊断分组也是可用来源，先按相同 JSON 结构构造清单再交给版本检查。
+
+## 6. B3a2.9 检查单份结果及校验错误
+
+按共享模式的部署步骤检出审核通过的提交。查询同一构建的 status。已登记的有效任务仍可查看，全部三份结果接收后，预期 `phase` 为 `结果已拉取`，`analysis_tasks.received` 为 3。
+
+使用原有轮次键、任务 ID 和 attempt。先核验修正后的已保存结果。
+
+```bash
+nice -n 19 "$py" vd-fix-analyze/scripts/run.py validate-result \
+  --config "$config" --round "$round" --task "$task" --attempt "$attempt"
+```
+
+要检查拒收错误格式，从已有结果复制一份到私有临时目录。先把 `result_json` 指向已修正的 attempt 里的 `outputs/result.json`。下面只改临时副本。
+
+```bash
+result_json='<absolute path to the corrected outputs/result.json>'
+scratch="$(nice -n 19 mktemp -d)" &&
+nice -n 19 "$py" - "$result_json" "$scratch/broken.json" <<'PY' &&
+import json
+from pathlib import Path
+import sys
+
+result = json.loads(Path(sys.argv[1]).read_bytes())
+first = result["proposals"]["alternatives"][0]
+result["proposals"]["alternatives"] = [first, first]
+Path(sys.argv[2]).write_text(json.dumps(result), encoding="utf-8")
+PY
+nice -n 19 "$py" vd-fix-analyze/scripts/run.py validate-result \
+  --config "$config" --round "$round" --task "$task" --attempt "$attempt" \
+  --result-file "$scratch/broken.json"
+```
+
+预期退出码为 4，details 中的 path 为 `/proposals/alternatives/1/type`，rule 为 `duplicate_type`。临时副本仍与原任务的输入和证据核对，结果库及原 attempt 保持不变。接收命令始终读取正式 attempt 的 `outputs/result.json`。

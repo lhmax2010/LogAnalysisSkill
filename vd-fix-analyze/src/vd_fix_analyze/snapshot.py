@@ -139,7 +139,7 @@ def snapshot(config, adapter, package, headers, log, folder, *, build_id, lists=
     foreign = [f['depotFile'] for f in (desc or {}).get('files', []) if f['depotFile'] not in own]
     cross = shelved and base and row_root != root
     affected = {root + p[len(row_root):]: f for p, f in own.items()}
-    candidates = diagnostics(log, config.raw['analyzer'])
+    candidates = diagnostics(log, config.raw['analyzer'], include_context=True)
     if not candidates:
         adapter.login_status(require_minimum=False)
         return {'mode': '仅诊断', 'reason': '未取得错误位置', 'package': package['key'],
@@ -153,6 +153,8 @@ def snapshot(config, adapter, package, headers, log, folder, *, build_id, lists=
     for diagnostic in candidates:
         classification = classify_path(diagnostic['path'], package['key']['name'], log_text)
         path, location = locate(classification, root, available)
+        if diagnostic.get('expansion_context') and (classification['kind'] != '源码' or location != '直接定位'):
+            continue
         locations.append({'diagnostic': diagnostic, 'classification': classification, 'depotFile': path, 'location': location})
         if path and path not in selected and len(selected) < config.raw['analyzer']['snapshot_max_files']:
             selected.append(path)
@@ -329,16 +331,20 @@ def snapshot(config, adapter, package, headers, log, folder, *, build_id, lists=
         if path not in contents:
             continue
         content, merged = contents[path]
-        matches = []
+        matches, context_matches = [], []
         for location in locations:
             if location['depotFile'] != path:
                 continue
             verdict = compare_source(content, location['diagnostic'], merged=merged, tabstop=tabstop,
                 candidates=candidate_contents, max_candidates=config.raw['analyzer']['ambiguity_candidates_max'])
             location['diagnostic_line_match'] = verdict
-            matches.append(verdict)
-        entry['diagnostic_line_match'] = next((v for v in ['不一致', '无法核对', '源码行一致'] if v in matches), '未核对')
-        if entry['diagnostic_line_match'] in {'不一致', '无法核对'}:
+            destination = context_matches if location['diagnostic'].get('expansion_context') else matches
+            destination.append(verdict)
+        entry['diagnostic_line_match'] = next((v for v in ('不一致', '无法核对', '源码行一致')
+                                               if v in matches + context_matches), '未核对')
+        if context_matches and not all(v == '源码行一致' for v in context_matches):
+            entry['edits_eligible'] = False
+        if {'不一致', '无法核对'}.intersection(matches):
             entry['edits_eligible'] = False
             diagnostic_only = True
         if entry.get('basis') == 'vd_practice' and entry['diagnostic_line_match'] == '不一致':
@@ -351,7 +357,7 @@ def snapshot(config, adapter, package, headers, log, folder, *, build_id, lists=
     if remaining < 2 * (datetime.now(timezone.utc)-started).total_seconds():
         notices.append({'reason': 'p4_ticket_low_after_snapshot', 'basis_version': digest(json_bytes(package)), 'hint': True})
     return {'mode': '仅诊断' if diagnostic_only else '可分析', 'files': result, 'locations': locations,
-            'package': package['key'], 'notices': notices, 'cross_package_files': foreign,
+            'package': package['key'], 'package_root': root, 'notices': notices, 'cross_package_files': foreign,
             'shelve_digest': (desc or {}).get('digest'), 'cross_branch': bool(cross), 'historical_input_unrecoverable': history_lost,
             'task_notice_interface': notices, 'round_report_rows': [n.get('message') for n in notices],
             'known_effect': '读取 shelve 会更新 shelveAccess', 'p4_audit': adapter.audit}

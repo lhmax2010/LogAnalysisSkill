@@ -11,6 +11,10 @@ from .variable_pages import parse as parse_variables, remember
 from .versions import build_key
 
 
+def escape_depot_chars(path):
+    return path.translate(str.maketrans({'@': '%40', '#': '%23', '%': '%25', '*': '%2A'}))
+
+
 def package_root(path):
     path = path.strip()
     if path.endswith('/...'):

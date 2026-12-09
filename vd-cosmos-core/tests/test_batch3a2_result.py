@@ -1,4 +1,6 @@
+import json
 from pathlib import Path
+import subprocess
 import unittest
 
 from vd_cosmos_core.analysis_result import SCHEMA, accept_result, check_r08, check_r28, edits_spec
@@ -45,7 +47,7 @@ class ResultTests(PackageFixture, unittest.TestCase):
 
     def test_repair_formats_checked_candidate_without_modifying_snapshot(self):
         source = atomic_write(self.root, 'src.txt', b'int n = 0;\n')
-        key = '//example/example.c'
+        key = KEY['path'] + '/src/example.c'
         snapshot = dict(self.snapshot, files=[{'depotFile': key, 'sha256': source['sha256'],
                                                'content': source, 'edits_eligible': True}])
         self.register('snapshot_completed', 'analyze.snapshot', {
@@ -64,6 +66,13 @@ class ResultTests(PackageFixture, unittest.TestCase):
         accepted = self.accept(task)
         patch = Path(accepted['artifact']['path']).with_name('candidate.patch')
         self.assertIn(b'+int n = 1;', patch.read_bytes())
+        self.assertIn(b'diff --git a/src/example.c b/src/example.c', patch.read_bytes())
+        scratch = self.root / 'scratch'
+        scratch.mkdir()
+        atomic_write(scratch, 'src/example.c', Path(source['path']).read_bytes())
+        subprocess.run(['git', 'apply', '--check', str(patch)], cwd=scratch, check=True)
+        self.assertEqual(json.loads(patch.with_name('patch-paths.json').read_bytes()),
+                         {'src/example.c': {'depot_path': key, 'task_copy': 'source/001'}})
         self.assertEqual(Path(source['path']).read_bytes(), b'int n = 0;\n')
 
     def test_extra_duplicate_truncated_size_and_foreign_evidence_fail(self):
